@@ -448,7 +448,7 @@ priv fn read_name(mut r: Reader, scope: Scope, text: str) -> u32 {
 /// A function's name without the prefix that files write.
 pub fn bare_function(name: str) -> str {
     let s = name.clone()
-    for prefix in ["_xlfn.", "_xlws."] { if s.len() > prefix.len() && fold_at(s, 0, prefix) { s = cut(s, prefix.len(), s.len()) } }
+    for prefix in ["_xlfn.", "_xlws.", "_xlpm."] { if s.len() > prefix.len() && fold_at(s, 0, prefix) { s = cut(s, prefix.len(), s.len()) } }
     s
 }
 
@@ -677,29 +677,75 @@ pub fn tidy_formula(src: str) -> str {
 
 /// The formula as files write it: with prefixes before the names of newer functions, and before the names that LET gives.
 pub fn file_formula(src: str) -> str {
-    let out = ""
-    let done: u64 = 0
     let toks = tokens(src)
     let given = let_names(src, toks)
+    let parts = Parts.of(src, toks)
     for i in 0..toks.len() {
         let t = toks[i]
+        if t.kind is .Op && src.byte(t.from) == '@' && i + 1 < toks.len() {
+            parts.texts[i] = "_xlfn.SINGLE("
+            let end = operand_end(src, toks, i + 1)
+            parts.after[end].push(")")
+        }
+        if t.kind is .Op && src.byte(t.from) == '#' && i > 0 && toks[i - 1].kind is .Ref {
+            parts.texts[i - 1] = "_xlfn.ANCHORARRAY(${parts.texts[i - 1]}"
+            parts.texts[i] = ")"
+        }
         if !(t.kind is .Name) { continue }
         let name = cut(src, t.from, t.to)
-        let mark = if i + 1 < toks.len() && toks[i + 1].kind is .Open {
+        if i + 1 < toks.len() && toks[i + 1].kind is .Open {
             let .Some(at) = find_function(name) else { continue }
             if !FUNCTIONS[at].late { continue }
-            if FUNCTIONS[at].id is .Sort | .Filter { "_xlfn._xlws." } else { "_xlfn." }
-        } else {
-            if !given.contains(std.text.ascii_upper_str(name)) { continue }
-            "_xlpm."
-        }
-        out.push(src[done..t.from])
-        out.push(mark)
-        out.push(name)
-        done = t.to
+            parts.texts[i] = "${if FUNCTIONS[at].id is .Sort | .Filter { "_xlfn._xlws." } else { "_xlfn." }}${name}"
+        } else if given.contains(std.text.ascii_upper_str(name)) { parts.texts[i] = "_xlpm.${name}" }
+    }
+    parts.joined(src, toks)
+}
+
+/// The text of each token, and what comes after it.
+priv struct Parts { texts: Vec<str>, after: Vec<str> }
+
+priv fn Parts.of(src: str, toks: Vec<Token>) -> Parts {
+    let p = Parts { texts: [], after: [] }
+    for t in toks {
+        p.texts.push(cut(src, t.from, t.to))
+        p.after.push("")
+    }
+    p
+}
+
+priv fn Parts.joined(p: Parts, src: str, toks: Vec<Token>) -> str {
+    let out = ""
+    let done: u64 = 0
+    for i in 0..toks.len() {
+        out.push(src[done..toks[i].from])
+        out.push(p.texts[i])
+        out.push(p.after[i])
+        done = toks[i].to
     }
     out.push(src[done..])
     out
+}
+
+/// The last token of what `@` before the token `at` works on: a call, brackets, or one reference with its `#`.
+priv fn operand_end(src: str, toks: Vec<Token>, at: u64) -> u64 {
+    let i = at
+    if toks[i].kind is .Name && i + 1 < toks.len() && toks[i + 1].kind is .Open { i += 1 }
+    if toks[i].kind is .Open { return closing(toks, i) }
+    if i + 1 < toks.len() && toks[i + 1].kind is .Op && src.byte(toks[i + 1].from) == '#' { i + 1 } else { i }
+}
+
+/// The bracket that closes the one at `open`, or the last token.
+priv fn closing(toks: Vec<Token>, open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..toks.len() {
+        if toks[i].kind is .Open { depth += 1 }
+        if toks[i].kind is .Close {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    toks.len() - 1
 }
 
 /// The names that LET gives to values: each first one of a pair.
@@ -723,8 +769,29 @@ priv fn let_names(src: str, toks: Vec<Token>) -> Set<str> {
     out
 }
 
-/// The formula as people read it: without those prefixes.
+/// The formula as people read it: without those prefixes, and with `#` and `@` for the functions that stand for them.
 pub fn shown_formula(src: str) -> str {
     if !src.contains("_xl") { return src.clone() }
-    src.replace("_xlfn._xlws.", "").replace("_xlfn.", "").replace("_xlpm.", "")
+    let toks = tokens(src)
+    let parts = Parts.of(src, toks)
+    for i in 0..toks.len() {
+        if !(toks[i].kind is .Name) { continue }
+        let name = std.text.ascii_upper_str(parts.texts[i])
+        parts.texts[i] = bare_function(parts.texts[i])
+        if i + 2 >= toks.len() || !(toks[i + 1].kind is .Open) { continue }
+        let end = closing(toks, i + 1)
+        if name == "_XLFN.ANCHORARRAY" && end == i + 3 && toks[i + 2].kind is .Ref {
+            parts.texts[i] = ""
+            parts.texts[i + 1] = ""
+            parts.texts[end] = "#"
+        }
+        if name == "_XLFN.SINGLE" {
+            parts.texts[i] = "@"
+            if operand_end(src, toks, i + 2) + 1 == end {
+                parts.texts[i + 1] = ""
+                parts.texts[end] = ""
+            }
+        }
+    }
+    parts.joined(src, toks)
 }

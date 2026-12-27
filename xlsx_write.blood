@@ -288,7 +288,7 @@ priv fn is_array(p: Parsed) -> bool {
             .Neg(x) | .Percent(x) => if is_block(p, x) { return true }
             .Call { f, args } => {
                 let info = FUNCTIONS[f.to_u64()]
-                if info.single || info.id is .If { for a in args { if is_block(p, a) { return true } } }
+                for i in 0..args.len() { if (info.single || info.id is .If || takes_one(info.id, i)) && is_block(p, args[i]) { return true } }
                 if info.id is .Filter | .Sort | .Sortby | .Unique | .Sequence | .Transpose | .Textsplit | .Take | .Drop | .Hstack | .Vstack | .Choosecols { return true }
             }
             _ => {}

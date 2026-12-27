@@ -345,7 +345,7 @@ pub fn App.paste(mut a: App, i: u64, how: Paste) needs { Mac, std.Unsafe, std.ta
     let to = a.wins[i].look.now()
     if !a.wins[i].look.wide(a.desk.docs[d].book.sheets[si]) { to = Area.cell(a.wins[i].look.r, a.wins[i].look.c) }
     let p = AppKit.pasteboard(AppKit.pasteboard_class())
-    let since = a.desk.docs[d].book.undo.len()
+    let since = a.desk.docs[d].book.mark()
     let got: Option<Area> = .None
     let own = AppKit.change_count(p) == a.clip_mark
     if own && a.clip is .Some(k) {
@@ -475,7 +475,7 @@ pub fn App.act(mut a: App, i: u64, tag: i64) needs { Mac, std.Unsafe, std.sys.Cl
     // The menus of the buttons open under them.
     let point = a.wins[i].mouse
     for x in a.wins[i].buttons { if x.0 == tag { point = Point { x: AppKit.frame(x.1).x, y: TOOL_H - 2.0 } } }
-    let since = a.desk.docs[d].book.undo.len()
+    let since = a.desk.docs[d].book.mark()
     match tag {
         U_UNDO => { a.undo(i, false); return }
         U_REDO => { a.undo(i, true); return }
@@ -1169,7 +1169,7 @@ pub fn App.press(mut a: App, i: u64, p: Point, clicks: i64, mods: u64) needs { M
         }
         .ColEdge { c } => {
             if clicks >= 2 {
-                let since = a.desk.docs[d].book.undo.len()
+                let since = a.desk.docs[d].book.mark()
                 let (from, to) = a.cols_with(i, c)
                 for x in from..to + 1 {
                     let need = a.col_need(i, si, x)

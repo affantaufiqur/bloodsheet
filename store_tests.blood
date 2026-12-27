@@ -148,7 +148,9 @@ fn random_call(mut g: std.rand.Rng) -> (str, str) {
     let c = ["A", "B", "C", "D", "E", "F"][g.below(6)]
     let e = std.num.min(g.below(6) + 1, 6)
     let n = g.below(5) + 1
-    match g.below(18) {
+    match g.below(20) {
+        18 => ("copy_cells", "\"from\":\"${c}${r}:G${r + n}\",\"to\":\"${["A", "B", "H"][g.below(3)]}${g.below(2600) + 1}\",\"what\":\"${["all", "values", "formats"][g.below(3)]}\"")
+        19 => ("copy_cells", "\"from\":\"G${r}\",\"to\":\"G${r}:G${r + g.below(300)}\"")
         16 => ("format_cells", "\"range\":\"${c}${g.below(4) + 1}:${c}2700\",\"number_format\":\"${["0.0", "#,##0.00", "0%"][g.below(3)]}\"")
         17 => ("format_cells", "\"range\":\"${c}${g.below(4) + 1}:G2700\",\"fill\":\"#00EE${g.below(9)}0\"")
         0 | 1 | 2 => ("write_cells", "\"start\":\"${c}${r}\",\"rows\":[[\"new ${g.below(99)}\",${g.below(999)}],[null,\"2024-03-04\"],[\"\",\"a,\\\"b\\\"\"]]")
@@ -181,7 +183,7 @@ fn edits_agree(seed: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, Page
         let (name, args) = random_call(mut g)
         let first = ""
         for k in 0..3u64 {
-            let answer = match d.run(name, "{\"document\":\"${k + 1}\",${args}}") { .Ok(x) => x, .Err(e) => "ERR ${e}" }
+            let answer = match d.run(name, "{\"document\":\"${k + 1}\",${args}}") { .Ok(x) => x.replace("\"document\":\"${k + 1}\"", ""), .Err(e) => "ERR ${e}" }
             if k == 0 { first = answer } else if answer != first { return .Some("${seed} ${i} ${name} ${args}: ${first} | ${answer}") }
         }
         if i % 12 == 11 {

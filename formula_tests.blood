@@ -43,4 +43,10 @@ test "names of sheets and functions" {
     assert tidy_formula("sum(a1:b2") == "SUM(A1:B2)" && file_formula("XLOOKUP(1,A:A,B:B)") == "_xlfn.XLOOKUP(1,A:A,B:B)"
     let named = "LET(q,B2*2,_r,SUM(1,q),q+_R+total)"
     assert file_formula(named) == "_xlfn.LET(_xlpm.q,B2*2,_xlpm._r,SUM(1,_xlpm.q),_xlpm.q+_xlpm._R+total)" && shown_formula(file_formula(named)) == named
+    // The marks for a filled block and for one value are functions in files.
+    assert file_formula("SUM(A2#)+@B1:B9") == "SUM(_xlfn.ANCHORARRAY(A2))+_xlfn.SINGLE(B1:B9)"
+    for f in ["SUM(A2#)+@B1:B9", "@Sheet2!A2#*2", "@INDEX(A1:B2,1,1)+1", "@(A1:A3+1)", "SORT(@A1#, 1)", "-@A:A&\"_xlfn.\"&1"] {
+        assert file_formula(f).contains("_xlfn.SINGLE(") && !file_formula(f).contains("@")
+        assert shown_formula(file_formula(f)) == f
+    }
 }

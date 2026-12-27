@@ -1155,6 +1155,7 @@ pub fn special(b: Book, mut c: Ctx, nodes: Vec<Node>, f: Fn, args: Vec<u32>) -> 
         }
         .Sort => {
             let v = eval(b, mut c, nodes, args[0])
+            if v is .One(.Bad(_)) { return v }
             let (rows, cols) = v.size(b)
             let .Ok(at) = arg_num(b, mut c, nodes, args, 1, 1.0) else { return bad(.Value) }
             let .Ok(way) = arg_num(b, mut c, nodes, args, 2, 1.0) else { return bad(.Value) }
@@ -1168,6 +1169,7 @@ pub fn special(b: Book, mut c: Ctx, nodes: Vec<Node>, f: Fn, args: Vec<u32>) -> 
         }
         .Sortby => {
             let v = eval(b, mut c, nodes, args[0])
+            if v is .One(.Bad(_)) { return v }
             let rows = v.size(b).0
             let keys: Vec<Vec<Value>> = []
             let falling: Vec<bool> = []
@@ -1211,6 +1213,7 @@ pub fn special(b: Book, mut c: Ctx, nodes: Vec<Node>, f: Fn, args: Vec<u32>) -> 
         }
         .Take | .Drop => {
             let v = eval(b, mut c, nodes, args[0])
+            if v is .One(.Bad(_)) { return v }
             let (rows, cols) = v.size(b)
             let take = f is .Take
             let .Ok(r) = arg_num(b, mut c, nodes, args, 1, if take { rows.to_f64() } else { 0.0 }) else { return bad(.Value) }
@@ -1222,6 +1225,7 @@ pub fn special(b: Book, mut c: Ctx, nodes: Vec<Node>, f: Fn, args: Vec<u32>) -> 
         }
         .Choosecols => {
             let v = eval(b, mut c, nodes, args[0])
+            if v is .One(.Bad(_)) { return v }
             let cols = v.size(b).1.to_i64()
             let places: Vec<u32> = []
             for i in 1..args.len() {

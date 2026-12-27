@@ -134,6 +134,8 @@ pub struct Book {
     pub active: u64 = 0
     pub next_id: u32 = 1
     pub undo: Vec<Step> = []
+    /// How many of the oldest steps went away.
+    pub forgotten: u64 = 0
     pub redo: Vec<Step> = []
     /// Counts the steps. The book has changes if it differs from `saved`.
     pub rev: u64 = 0
@@ -721,7 +723,10 @@ pub fn Book.step(mut b: Book, label: str, sheet: u32, area: Area, move changes: 
     let moves = moves_rows(changes)
     let back = b.make(move changes)
     b.undo.push(Step { changes: back, sheet, area, rev: b.rev, label: label.clone() })
-    if b.undo.len() > UNDO_LIMIT { let _ = b.undo.try_remove(0) }
+    if b.undo.len() > UNDO_LIMIT {
+        let _ = b.undo.try_remove(0)
+        b.forgotten += 1
+    }
     b.redo.clear()
     b.top_rev += 1
     b.rev = b.top_rev
@@ -769,8 +774,14 @@ priv fn Book.rest(mut b: Book, moved: bool) {
     if large && moved { let _ = std.mem.trim_heap() }
 }
 
-/// Makes one step of all steps after the first `since` ones.
-pub fn Book.fuse(mut b: Book, since: u64, label: str) {
+pub fn last_label(steps: Vec<Step>) -> str { if steps.is_empty() { "" } else { steps[steps.len() - 1].label.clone() } }
+
+/// How many steps there were until now, for `fuse`.
+pub fn Book.mark(b: Book) -> u64 { b.forgotten + b.undo.len() }
+
+/// Makes one step of all steps since a mark.
+pub fn Book.fuse(mut b: Book, mark: u64, label: str) {
+    let since = if mark > b.forgotten { mark - b.forgotten } else { 0 }
     while b.undo.len() > since + 1 {
         let .Some(last) = b.undo.try_pop() else { return }
         let i = b.undo.len() - 1

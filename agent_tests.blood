@@ -8,13 +8,48 @@ test "an agent writes, reads and undoes" {
         let d = Desk {}
         assert ask(mut d, "read_range", "{}").starts_with("ERR No document")
         let _ = ask(mut d, "create_document", "{}")
-        assert ask(mut d, "write_cells", r#"{"start":"B2","rows":[[1,"=B2*2"],[null,"x"]]}"#) == r#"{"written":"B2:C3","results":{"C2":"2"}}"#
+        assert ask(mut d, "write_cells", r#"{"start":"B2","rows":[[1,"=B2*2"],[null,"x"]]}"#) == r#"{"document":"1","sheet":"Sheet1","written":"B2:C3","results":{"C2":"2"}}"#
         assert ask(mut d, "read_range", r#"{"range":"B2:C3"}"#).contains(r#""rows":[["1","2"],["","x"]],"inputs":{"C2":"=B2*2"}"#)
         assert ask(mut d, "write_cells", r#"{"start":"A1","rows":[["=SUM("]]}"#).starts_with("ERR A1:")
-        assert ask(mut d, "undo", "{}") == r#"{"steps":1}"#
+        assert ask(mut d, "undo", "{}") == r#"{"document":"1","steps":1,"undone":["Agent Edit, Sheet1!B2:C3"]}"#
         assert ask(mut d, "read_range", r#"{"range":"B2"}"#).contains(r#""rows":[[""]]"#)
         assert ask(mut d, "read_range", "[]").starts_with("ERR")
         assert ask(mut d, "read_range", "{").starts_with("ERR")
+    }
+}
+
+test "an agent fills, copies, filters and closes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } {
+        let d = Desk {}
+        let _ = ask(mut d, "create_document", "{}")
+        let _ = ask(mut d, "write_cells", r#"{"start":"A1","rows":[["k","n","d"],["a","$1.50","=B2*2"],["b","$2.00"],["a","$3.00"],["c","$4.00"]]}"#)
+        assert ask(mut d, "copy_cells", r#"{"from":"C2","to":"C2:C5"}"#).contains(r#""written":"C2:C5","results":{"C2":"$3.00","C3":"$4.00","C4":"$6.00","C5":"$8.00"}"#)
+        assert ask(mut d, "copy_cells", r#"{"from":"A2:B3","to":"E1:F3"}"#).starts_with("ERR E1:F3 is not a multiple")
+        assert ask(mut d, "filter_rows", r#"{"column":"A","values":["a"]}"#).contains(r#""rows_shown":2"#)
+        assert ask(mut d, "read_range", r#"{"range":"A1:A5"}"#).contains(r#""filter":"A1:C5","hidden_rows":["3:3","5:5"]"#)
+        assert ask(mut d, "undo", "{}").contains(r#""undone":["Filter, Sheet1!A1:C5"]"#)
+        assert !ask(mut d, "read_range", "{}").contains("filter")
+        // A change has to say for which document it is, and a copy between two brings results.
+        let _ = ask(mut d, "create_document", "{}")
+        assert ask(mut d, "write_cells", r#"{"start":"A1","rows":[[1]]}"#).starts_with("ERR More than one document is open")
+        assert ask(mut d, "copy_cells", r#"{"document":"1","from":"A1:C5","to":"B2","to_document":"2"}"#).contains(r#""to_document":"2","sheet":"Sheet1","written":"B2:D6""#)
+        assert ask(mut d, "read_range", r#"{"document":"2","range":"D3"}"#).contains(r#""rows":[["$3.00"]],"inputs":{"D3":"3"}"#)
+        assert ask(mut d, "close_document", r#"{"document":"2"}"#).starts_with("ERR ") && ask(mut d, "close_document", r#"{"document":"2","discard":true}"#).contains("closed")
+        assert d.docs.len() == 1
+    }
+}
+
+test "an agent sees what a formula fills, and why one fails" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } {
+        let d = Desk {}
+        let _ = ask(mut d, "create_document", "{}")
+        let _ = ask(mut d, "write_cells", r#"{"start":"A1","rows":[["2026-01-05","$2.00"],["2026-01-03","$3.00"],["=SORT(A1:B2)"],[null],["=SUM(B1:B2)"]]}"#)
+        assert ask(mut d, "read_range", r#"{"range":"A3:B5"}"#).contains(r#""rows":[["2026-01-03","$3.00"],["2026-01-05","$2.00"],["$5.00",""]],"inputs":{"A3":"=SORT(A1:B2)","A5":"=SUM(B1:B2)"},"fills":{"A3":"A3:B4"}"#)
+        assert ask(mut d, "undo", "{}").contains(r#""steps":1"#) && ask(mut d, "read_range", "{}").contains(r#""used":"""#)
+        assert ask(mut d, "write_cells", r#"{"start":"A1","rows":[["=FOOBAR(1)"]]}"#).contains("#NAME? There is no function FOOBAR.")
+        let _ = ask(mut d, "format_cells", r##"{"range":"A1:C3","bold":true}"##)
+        assert ask(mut d, "read_range", r#"{"range":"A1:D4","looks":true}"#).contains(r#""looks":{"A1:C3":{"bold":true}}"#)
+        assert ask(mut d, "read_range", r#"{"range":"A1048577"}"#).starts_with("ERR A1048577 is outside")
     }
 }
 
@@ -28,5 +63,5 @@ test "each tool in the list is one that runs, and the list is JSON" {
         assert t.get("name") is .Some(x) && is_tool(x.as_str() ?? "")
         n += 1
     }
-    assert n == 15
+    assert n == 17
 }

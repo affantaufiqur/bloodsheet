@@ -88,9 +88,9 @@ For other agents, use the command `/Applications/Bloodsheet.app/Contents/MacOS/B
 An agent works in the open app, so you see each change, and Undo takes it back. If the app is closed, it opens. With
 `mcp --headless`, the agent works on files without the app.
 
-The tools are `list_documents`, `open_document`, `create_document`, `read_range`, `write_cells`, `format_cells`,
-`insert_rows_or_columns`, `delete_rows_or_columns`, `sort_range`, `filter_rows`, `update_layout`, `manage_sheets`,
-`find`, `save_document` and `undo`.
+The tools are `list_documents`, `open_document`, `create_document`, `read_range`, `write_cells`, `copy_cells`,
+`format_cells`, `insert_rows_or_columns`, `delete_rows_or_columns`, `sort_range`, `filter_rows`, `update_layout`,
+`manage_sheets`, `find`, `save_document`, `close_document` and `undo`.
 
 The app and the agent talk through a socket in `~/Library/Application Support/Bloodsheet`. Nothing goes to the network.
 

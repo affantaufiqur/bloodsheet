@@ -376,12 +376,19 @@ pub fn bloodsheet_asked(this: Obj, cmd: Obj, note: Option<Obj>) {
 }
 
 /// Runs a tool of an agent, and shows what it did.
-priv fn App.serve(mut a: App, name: str, args: str) -> str needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } {
-    let moves = name == "insert_rows_or_columns" || name == "delete_rows_or_columns" || name == "sort_range" || name == "manage_sheets" || name == "undo" || name == "filter_rows"
+priv fn App.serve(mut a: App, name: str, args: str) -> str needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, Pages, std.tasks.Tasks } {
+    let moves = name == "insert_rows_or_columns" || name == "delete_rows_or_columns" || name == "sort_range" || name == "manage_sheets" || name == "undo" || name == "filter_rows" || name == "close_document"
     if moves { for w in a.wins { if w.edit is .Some(_) { return "-The person types in a cell now. Try again in some seconds." } } }
     let before: Vec<(u64, u64)> = []
     for x in a.desk.docs { before.push((x.id, x.book.rev)) }
     let got = a.desk.run(name, args)
+    // The windows of documents that it closed.
+    let gone: Vec<Obj> = []
+    for w in a.wins { if a.desk.index(w.doc) is .None { gone.push(w.window) } }
+    for w in gone {
+        a.forget(w)
+        AppKit.close(w)
+    }
     let changed = a.desk.docs.len() != before.len() || name == "save_document" || name == "open_document" || name == "update_layout" || name == "manage_sheets"
     for x in a.desk.docs { for y in before { if x.id == y.0 && x.book.rev != y.1 { changed = true } } }
     if changed {
@@ -402,13 +409,10 @@ priv fn App.make_height(mut a: App, before: Vec<(u64, u64)>) needs { Mac, std.Un
         for x in touched {
             let (si, from, to) = x
             if to - from > 3_000 { continue }
-            let since = a.desk.docs[d].book.undo.len()
+            let since = a.desk.docs[d].book.mark()
+            let label = last_label(a.desk.docs[d].book.undo)
             a.fit_rows(i, si, from, to, true)
-            let now = a.desk.docs[d].book.undo.len()
-            if now > since && since > 0 {
-                let label = a.desk.docs[d].book.undo[since - 1].label.clone()
-                a.desk.docs[d].book.fuse(since - 1, label)
-            }
+            if a.desk.docs[d].book.mark() > since && since > 0 { a.desk.docs[d].book.fuse(since - 1, label) }
         }
         a.refresh(i)
     }

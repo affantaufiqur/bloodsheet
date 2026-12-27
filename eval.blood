@@ -264,7 +264,7 @@ pub fn power(x: f64, y: f64) -> f64 {
 
 priv fn call(b: Book, mut c: Ctx, nodes: Vec<Node>, place: u32, args: Vec<u32>) -> Val needs { std.tasks.Tasks } {
     let f = FUNCTIONS[place.to_u64()].id
-    if !FUNCTIONS[place.to_u64()].single { return special(b, mut c, nodes, f, args) }
+    if !FUNCTIONS[place.to_u64()].single { return if c.blocks { over_blocks(b, mut c, nodes, f, args) } else { special(b, mut c, nodes, f, args) } }
     let vals: Vec<Val> = Vec.with_capacity(args.len())
     let all_one = true
     for a in args {
@@ -291,6 +291,73 @@ priv fn call(b: Book, mut c: Ctx, nodes: Vec<Node>, place: u32, args: Vec<u32>) 
             xs.clear()
             for v in vals { xs.push(v.at(b, i, j)) }
             cells.push(simple(b, f, xs))
+        }
+    }
+    .Grid { rows, cols, cells }
+}
+
+/// Whether a function on ranges takes one value as its argument `i`, such as the condition of SUMIF. For a block there it
+/// gives a block of results.
+pub fn takes_one(f: Fn, i: u64) -> bool {
+    match f {
+        .Sumif | .Countif | .Averageif | .Percentile | .PercentileInc | .Quartile | .QuartileInc => i == 1
+        .Sumifs | .Averageifs | .Maxifs | .Minifs => i > 0 && i % 2 == 0
+        .Countifs => i % 2 == 1
+        .Vlookup | .Hlookup => i == 0 || i == 2
+        .Lookup | .Rank | .RankEq | .Forecast | .ForecastLinear | .Npv | .Xnpv | .Textsplit => i == 0
+        .Index => i == 1 || i == 2
+        .Networkdays | .Workday | .Randbetween => i < 2
+        .Ifs | .Switch | .Choose => true
+        _ => false
+    }
+}
+
+/// Runs a function once, or for each cell of the blocks that it got where it takes one value.
+priv fn over_blocks(b: Book, mut c: Ctx, nodes: Vec<Node>, f: Fn, args: Vec<u32>) -> Val needs { std.tasks.Tasks } {
+    // Which arguments, and what they are.
+    let blocks: Vec<(u64, Val)> = []
+    // These work on whole blocks only if one of their tests is a block.
+    let chooses = f is .Ifs | .Switch | .Choose
+    let asked = !chooses
+    for i in 0..args.len() {
+        let node = nodes[args[i].to_u64()]
+        if !takes_one(f, i) || node is .Lit(_) | .Missing { continue }
+        if node is .Cells { area, .. } { if area.is_cell() { continue } }
+        if chooses && !asked && !(match f { .Ifs => i % 2 == 0, .Switch => i == 0 || (i % 2 == 1 && i + 1 < args.len()), _ => i == 0 }) { continue }
+        let v = eval(b, mut c, nodes, args[i])
+        if is_one(v) { continue }
+        if !asked {
+            // The values to choose from are blocks too, and some came before this test.
+            asked = true
+            blocks.clear()
+            for k in 0..i {
+                let x = eval(b, mut c, nodes, args[k])
+                if !is_one(x) { blocks.push((k, x)) }
+            }
+        }
+        blocks.push((i, v))
+    }
+    if blocks.is_empty() || !asked { return special(b, mut c, nodes, f, args) }
+    let rows: u32 = 1
+    let cols: u32 = 1
+    for x in blocks {
+        let (r, k) = x.1.size(b)
+        rows = std.num.max(rows, r)
+        cols = std.num.max(cols, k)
+    }
+    // The blocks give way to one value of each at a time.
+    let own = nodes.clone()
+    let mine = args.clone()
+    let from = own.len()
+    for x in blocks {
+        mine[x.0] = own.len().to_u32()
+        own.push(.Missing)
+    }
+    let cells: Vec<Value> = Vec.with_capacity(rows.to_u64() * cols.to_u64())
+    for i in 0..rows {
+        for j in 0..cols {
+            for k in 0..blocks.len() { own[from + k] = .Lit(blocks[k].1.at(b, i, j)) }
+            cells.push(special(b, mut c, own, f, mine).at(b, 0, 0))
         }
     }
     .Grid { rows, cols, cells }

@@ -303,3 +303,11 @@ test "a file with a column without a name has a header" {
         assert b.has_header(0, area("A1:D3")) && !b.has_header(0, area("A2:D3"))
     }
 }
+
+test "functions on ranges take blocks of conditions" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 a", "A2 b", "A3 a", "B1 1", "B2 2", "B3 4", "D1 a", "D2 b", "D3 c", "E1 =SUMIFS(B1:B3,A1:A3,D1:D3)", "F1 =COUNTIF(A1:A3,D1:D3)", "G1 =VLOOKUP(D1:D2,A1:B3,2,FALSE)", "H1 =INDEX(B1:B3,{3;1})", "I1 =IFS(B1:B3>2,\"big\",TRUE,A1:A3)", "J1 =PMT(B1:B3/100,12,-100)", "K1 =SUM(SUMIF(A1:A3,{\"a\",\"b\"},B1:B3))", "L1 =SORT(FILTER(A1:B3,B1:B3>9),2)"])
+        for x in [("E1", "5"), ("E2", "2"), ("E3", "0"), ("F1", "2"), ("F3", "0"), ("G2", "2"), ("H1", "4"), ("H2", "1"), ("I1", "a"), ("I2", "b"), ("I3", "big"), ("K1", "7"), ("L1", "#N/A")] { assert "${x.0} ${see(b, x.0)}" == "${x.0} ${x.1}" }
+        assert see(b, "J3") != ""
+    }
+}

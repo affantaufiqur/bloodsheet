@@ -352,7 +352,7 @@ pub fn App.finish(mut a: App, i: u64) -> bool needs { Mac, std.Unsafe, std.tasks
     }
     a.desk.docs[d].book.active = si
     if text != a.desk.docs[d].book.input_at(si, r, c) {
-        let since = a.desk.docs[d].book.undo.len()
+        let since = a.desk.docs[d].book.mark()
         let why = a.desk.docs[d].book.enter(si, [Entry { r, c, text: text.clone() }], "Typing")
         if why is .Some(_) && text.starts_with("=") {
             // The last brackets are easy to forget.

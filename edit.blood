@@ -75,7 +75,7 @@ priv fn Book.format_of(b: Book, nodes: Vec<Node>, at: u32, deep: u64) -> str {
             }
         }
         .Call { f, args } => match FUNCTIONS[f.to_u64()].id {
-            .Sum | .Average | .Min | .Max | .Median | .Round | .Roundup | .Rounddown | .Abs | .Iferror | .Ifna | .Large | .Small | .Sumif | .Averageif | .Sumifs | .Averageifs | .Maxifs | .Minifs | .Index | .Filter | .Sort | .Unique => {
+            .Sum | .Average | .Min | .Max | .Median | .Round | .Roundup | .Rounddown | .Abs | .Iferror | .Ifna | .Large | .Small | .Sumif | .Averageif | .Sumifs | .Averageifs | .Maxifs | .Minifs | .Index | .Filter | .Sort | .Sortby | .Unique | .Take | .Drop => {
                 if args.is_empty() { return "" }
                 let last = FUNCTIONS[f.to_u64()].id is .Sumif | .Averageif
                 b.format_of(nodes, if last && args.len() > 2 { args[2] } else { args[0] }, deep + 1)
@@ -112,11 +112,72 @@ pub fn Book.enter(mut b: Book, si: u64, items: Vec<Entry>, label: str) -> Option
         puts.push(typed_put(mut b, si, scope, e))
     }
     let a = span_of(puts)
-    let since = b.undo.len()
+    let since = b.mark()
     b.step(label, id, a, [.Cells { sheet: id, puts }])
+    b.dress_results(si, items)
     b.make_room(si, items)
     b.fuse(since, label)
     .None
+}
+
+/// Gives new formulas the number format of what they read, if that got it in the same step, and gives it to all cells
+/// that a result fills.
+priv fn Book.dress_results(mut b: Book, si: u64, items: Vec<Entry>) needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    // A formula may read one that comes later in the list.
+    for _ in 0..4 {
+        let puts: Vec<Put> = []
+        for e in items {
+            if !is_formula(e.text) { continue }
+            let s = b.sheets[si]
+            let .Some(x) = s.cell(e.r, e.c) else { continue }
+            if x.f == 0 || x.f & FILLED != 0 { continue }
+            let f = s.forms[x.f.to_u64() - 1]
+            for j in 0..std.num.min(f.cols, 500) {
+                let code = ""
+                let known = false
+                for i in 0..f.rows {
+                    let old = s.style(e.r + i, e.c + j)
+                    let st = b.style_of(old)
+                    if st.format != 0 { continue }
+                    if !known {
+                        code = b.column_format(f.p, j, f.cols)
+                        known = true
+                    }
+                    if code.is_empty() { break }
+                    let put = s.copy_of(e.r + i, e.c + j, e.r + i, e.c + j)
+                    st.format = b.format_id(code)
+                    put.s = b.intern(st)
+                    puts.push(put)
+                }
+            }
+        }
+        if puts.is_empty() { return }
+        let a = span_of(puts)
+        b.step("Format", id, a, [.Cells { sheet: id, puts }])
+    }
+}
+
+/// The number format for a column of a formula's result. Rows of a table bring the formats of its columns.
+priv fn Book.column_format(b: Book, p: Parsed, j: u32, cols: u32) -> str {
+    if p.nodes.is_empty() { return "" }
+    if cols == 1 { return b.format_of(p.nodes, p.root, 0) }
+    let at = p.root
+    loop {
+        match p.nodes[at.to_u64()] {
+            .Cells { sheet, area } => {
+                if area.cols() != cols { return "" }
+                return b.format_of([.Cells { sheet, area: Area { c0: area.c0 + j, c1: area.c0 + j, ..area } }], 0, 0)
+            }
+            .Call { f, args } => match FUNCTIONS[f.to_u64()].id {
+                .Filter | .Sort | .Sortby | .Unique | .Take | .Drop | .Iferror | .Ifna => at = args[0]
+                .Xlookup => at = args[2]
+                _ => return b.format_of(p.nodes, p.root, 0)
+            }
+            _ => return b.format_of(p.nodes, p.root, 0)
+        }
+    }
+    ""
 }
 
 /// About how wide a text is in the usual font.
