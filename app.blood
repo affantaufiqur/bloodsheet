@@ -115,6 +115,9 @@ pub fn App.new_window(mut a: App, doc: u64) needs { Mac, std.Unsafe, std.tasks.T
     AppKit.set_release_on_close(window, false)
     AppKit.set_min_size(window, Point { x: 460.0, y: 320.0 })
     AppKit.set_restores(window, false)
+    // All colors are sRGB. In the wider space of the screen, macOS keeps the picture of the window with 16 bits for each
+    // color, which takes twice the memory.
+    AppKit.set_space(window, AppKit.srgb(AppKit.space_class()))
     AppKit.set_tabbing(window, 1)
     AppKit.set_tab_group(window, ns("bloodsheet"))
     AppKit.set_clear_title(window, true)

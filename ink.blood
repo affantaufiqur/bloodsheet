@@ -71,9 +71,9 @@ priv fn set_line(text: str, attrs: Obj, mut out: Setting) needs { Mac, std.Unsaf
     out.lines.push((line, w))
 }
 
-/// Forgets the texts when there are many.
+/// Forgets the texts when there are many: each takes about 1.5 KB. A large screen shows fewer than this.
 pub fn Ink.tidy(mut k: Ink) needs { Mac } {
-    if k.settings.len() < 6000 { return }
+    if k.settings.len() < 3000 { return }
     for s in k.settings { for l in s.lines { Graphics.release(l.0) } }
     k.settings.clear()
     k.places = Map.new()

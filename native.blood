@@ -193,6 +193,7 @@ pub extern service AppKit {
     @objc("setMinSize:") fn set_min_size(w: Obj, move s: Point)
     @objc("setRestorable:") fn set_restores(w: Obj, v: bool)
     @objc("setTabbingMode:") fn set_tabbing(w: Obj, mode: i64)
+    @objc("setColorSpace:") fn set_space(w: Obj, space: Obj)
     @objc("setTabbingIdentifier:") fn set_tab_group(w: Obj, id: Obj)
     @objc("setTitlebarAppearsTransparent:") fn set_clear_title(w: Obj, v: bool)
     @objc("setTitlebarSeparatorStyle:") fn set_title_line(w: Obj, v: i64)

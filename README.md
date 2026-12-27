@@ -31,7 +31,8 @@ build yourself opens without this.
 ## Speed
 
 Measured on an 8-core Mac with 16 GB of memory, without the window, on files from `bench/make_csv.py` with 6 columns.
-The memory is what the app uses after each step. The window adds about 60 MB.
+The memory is what the app uses after each step. The window adds about 45 MB: 14 MB for its picture on a Retina screen, and
+most of the rest for AppKit.
 
 | | 1 million rows, 55 MB | 100 million rows, 5.9 GB |
 | --- | --- | --- |
