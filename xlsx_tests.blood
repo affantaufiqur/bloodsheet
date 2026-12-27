@@ -47,6 +47,18 @@ test "a new book keeps its cells, looks and layout in a file" {
     }
 }
 
+test "other apps find the names of functions that they know" {
+    provide { std.tasks.PoolTasks } {
+        let b = Book.new()
+        type_in(mut b, 0, "A1", "=XLOOKUP(1,B1:B3,C1:C3)")
+        type_in(mut b, 0, "A2", "=SORT(B1:B3)")
+        let p = read_package(b.write_xlsx().into_vec())
+        let .Some(files) = p else { assert false; return }
+        let sheet = files.text("xl/worksheets/sheet1.xml") ?? ""
+        assert sheet.contains(">_xlfn.XLOOKUP(1,") && sheet.contains(">_xlfn._xlws.SORT(")
+    }
+}
+
 test "changes to a file that was read are kept at each save" {
     provide { std.tasks.PoolTasks } {
         let b = Book.new()

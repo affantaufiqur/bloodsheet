@@ -675,23 +675,51 @@ pub fn tidy_formula(src: str) -> str {
     out
 }
 
-/// The formula as files write it: with prefixes before the names of newer functions.
+/// The formula as files write it: with prefixes before the names of newer functions, and before the names that LET gives.
 pub fn file_formula(src: str) -> str {
     let out = ""
     let done: u64 = 0
     let toks = tokens(src)
+    let given = let_names(src, toks)
     for i in 0..toks.len() {
         let t = toks[i]
-        if !(t.kind is .Name) || i + 1 >= toks.len() || !(toks[i + 1].kind is .Open) { continue }
+        if !(t.kind is .Name) { continue }
         let name = cut(src, t.from, t.to)
-        let .Some(at) = find_function(name) else { continue }
-        if !FUNCTIONS[at].late { continue }
+        let mark = if i + 1 < toks.len() && toks[i + 1].kind is .Open {
+            let .Some(at) = find_function(name) else { continue }
+            if !FUNCTIONS[at].late { continue }
+            if FUNCTIONS[at].id is .Sort | .Filter { "_xlfn._xlws." } else { "_xlfn." }
+        } else {
+            if !given.contains(std.text.ascii_upper_str(name)) { continue }
+            "_xlpm."
+        }
         out.push(src[done..t.from])
-        out.push(if FUNCTIONS[at].id is .Sort | .Filter { "_xlfn._xlws." } else { "_xlfn." })
+        out.push(mark)
         out.push(name)
         done = t.to
     }
     out.push(src[done..])
+    out
+}
+
+/// The names that LET gives to values: each first one of a pair.
+priv fn let_names(src: str, toks: Vec<Token>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    // For each open bracket: whether it is one of LET, and how many commas came after it.
+    let open: Vec<(bool, u64)> = []
+    for i in 0..toks.len() {
+        let n = open.len()
+        match toks[i].kind {
+            .Open => open.push((i > 0 && toks[i - 1].kind is .Name && std.text.eq_ignore_ascii_case(bare_function(cut(src, toks[i - 1].from, toks[i - 1].to)), "let"), 0))
+            .BraceOpen => open.push((false, 0))
+            .Close | .BraceClose => { let _ = (try open.pop()).ok() }
+            .Comma => if n > 0 { open[n - 1].1 += 1 }
+            .Name => if n > 0 && open[n - 1].0 && open[n - 1].1 % 2 == 0 && i + 1 < toks.len() && toks[i + 1].kind is .Comma {
+                out.insert(std.text.ascii_upper_str(cut(src, toks[i].from, toks[i].to)))
+            }
+            _ => {}
+        }
+    }
     out
 }
 

@@ -229,5 +229,21 @@ pub fn from_excel(s: str) -> str {
 /// Part of a text, or "" if it would cut a character in two.
 priv fn cut_bytes(s: str, from: u64, to: u64) -> str { if s.is_char_boundary(from) && s.is_char_boundary(to) { cut(s, from, to) } else { "" } }
 
-/// Excel would take these texts for a character that it writes in another way.
-pub fn to_excel(s: str) -> str { escape(if s.contains("_x") { s.replace("_x", "_x005F_x") } else { s.clone() }) }
+/// The text for a file of Excel. A part such as `_x000D_` gets a mark, or Excel would take it for a character. Names such
+/// as `_xlfn.XLOOKUP` have to stay as they are.
+pub fn to_excel(s: str) -> str {
+    if !s.contains("_x") { return escape(s) }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 7 <= s.len() {
+        if s.byte(i) == '_' && s.byte(i + 1) == 'x' && s.byte(i + 6) == '_' && (try std.num.parse_u64_radix(cut_bytes(s, i + 2, i + 6), 16)).ok() is .Some(_) {
+            out.push(s[from..i])
+            out.push("_x005F")
+            from = i
+        }
+        i += 1
+    }
+    out.push(s[from..])
+    escape(out)
+}

@@ -54,4 +54,6 @@ test "reads XML" {
     assert x.next(s) && x.opens(s, "a") && x.attr(s, "k") is .Some("1 > 0") && x.attr(s, "r") is .Some("B2") && x.attr(s, "z") is .None
     assert x.next(s) && x.empty && x.next(s) && unescape(s, x.from, x.to) == "t&AB" && x.next(s) && x.inner(s) == "1" && x.next(s) && x.closes(s, "a") && !x.next(s)
     assert to_excel("a<b_x000D_\u{1}") == "a&lt;b_x005F_x000D__x0001_" && from_excel("a_x005F_x000D_b_x000D__x0001_") == "a_x000D_b\u{1}"
+    assert to_excel("_xlfn.IFS(A1_x)") == "_xlfn.IFS(A1_x)"
+    for s in ["_x0041_x0042_", "__x0041__x", "_x005F_", "_xlfn._xlws.SORT(a_x00e9_)", "_x_x0041_é_x"] { assert from_excel(to_excel(s)) == s }
 }
