@@ -59,6 +59,22 @@ test "other apps find the names of functions that they know" {
     }
 }
 
+test "a save repairs the function names that the first version wrote" {
+    provide { std.tasks.PoolTasks } {
+        let b = Book.new()
+        type_in(mut b, 0, "A1", "=UNIQUE(C1:C3)")
+        type_in(mut b, 0, "B1", "=A1#*2")
+        let part = "xl/worksheets/sheet1.xml"
+        let .Some(files) = read_package(b.write_xlsx().into_vec()) else { assert false; return }
+        let good = files.text(part) ?? ""
+        files.put(part, good.replace("_xlfn.ANCHORARRAY(A1)", "A1#").replace("_xlfn.", "_x005F_xlfn."))
+        let .Ok(old) = read_xlsx(files.write().into_vec(), 45000.0, false) else { assert false; return }
+        assert old.input_at(0, 0, 0) == "=UNIQUE(C1:C3)" && old.input_at(0, 0, 1) == "=A1#*2"
+        let .Some(new) = read_package(old.write_xlsx().into_vec()) else { assert false; return }
+        assert (new.text(part) ?? "").contains(">_xlfn.UNIQUE(C1:C3)<") && (new.text(part) ?? "").contains(">_xlfn.ANCHORARRAY(A1)*2<")
+    }
+}
+
 test "changes to a file that was read are kept at each save" {
     provide { std.tasks.PoolTasks } {
         let b = Book.new()

@@ -769,6 +769,14 @@ priv fn let_names(src: str, toks: Vec<Token>) -> Set<str> {
     out
 }
 
+/// Whether a formula has `#` after a reference, which files write as a function.
+pub fn has_spill_mark(src: str) -> bool {
+    if !src.contains("#") { return false }
+    let toks = tokens(src)
+    for i in 1..toks.len() { if toks[i].kind is .Op && src.byte(toks[i].from) == '#' && toks[i - 1].kind is .Ref { return true } }
+    false
+}
+
 /// The formula as people read it: without those prefixes, and with `#` and `@` for the functions that stand for them.
 pub fn shown_formula(src: str) -> str {
     if !src.contains("_xl") { return src.clone() }

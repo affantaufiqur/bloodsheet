@@ -375,7 +375,10 @@ priv fn read_sheet(mut b: Book, mut sh: Sheet, s: str, strings: Vec<str>, scope:
                             let ft = x.attr(s, "t") ?? ""
                             let si = x.count(s, "si")
                             let ref_ = x.attr(s, "ref") ?? ""
-                            let text = from_excel(x.inner(s))
+                            let raw = x.inner(s)
+                            let text = from_excel(raw)
+                            // Excel refuses what the first version of Bloodsheet wrote, so the next save writes this sheet again.
+                            if raw.contains("_x005F_xl") || has_spill_mark(text) { sh.cells_changed = true }
                             if ft == "dataTable" { continue }
                             if ft == "shared" {
                                 if !text.is_empty() {
