@@ -1,0 +1,78 @@
+/// Tests for reading and writing XLSX files.
+namespace bloodsheet
+
+priv fn again(mut b: Book) -> Book needs { std.tasks.Tasks } {
+    let bytes = b.write_xlsx().into_vec()
+    match read_xlsx(bytes, 45000.0, false) { .Ok(x) => x, .Err(e) => { assert e == ""; Book.new() } }
+}
+
+priv fn type_in(mut b: Book, si: u64, at: str, text: str) needs { std.tasks.Tasks } {
+    let a = parse_area(at) ?? Area.cell(0, 0)
+    assert b.enter(si, [Entry { r: a.r0, c: a.c0, text: text.clone() }], "Type").is_none()
+}
+
+test "a new book keeps its cells, looks and layout in a file" {
+    provide { std.tasks.PoolTasks } {
+        let b = Book.new()
+        type_in(mut b, 0, "A1", "Name <&> \"x\"")
+        type_in(mut b, 0, "A2", " two\nlines ")
+        type_in(mut b, 0, "B1", "12.5%")
+        type_in(mut b, 0, "B2", "2026-03-01")
+        type_in(mut b, 0, "B3", "=SUM(B1:B2)*2")
+        type_in(mut b, 0, "C1", "TRUE")
+        type_in(mut b, 0, "C2", "=1/0")
+        type_in(mut b, 0, "C3", "'007")
+        b.restyle(0, [Area { r0: 0, c0: 0, r1: 0, c1: 1 }], "Look") { st => st.bold = true; st.fill = 0xff3e9b55; st.align = 2; st.lines = 8 }
+        b.freeze(0, 1, 1)
+        b.merge(0, Area { r0: 4, c0: 0, r1: 5, c1: 2 })
+        b.set_cols(0, 0, 0, "Width") { c, _ => c.w = 154.0 }
+        b.set_rows(0, 1, 1, "Height") { r => r.h = 42.0 }
+        let _ = b.add_sheet("It's", 1)
+        type_in(mut b, 1, "A1", "=Sheet1!B1")
+        let x = again(mut b)
+        assert x.sheets.len() == 2
+        assert x.sheets[1].name == "It's"
+        for at in ["A1", "A2", "B1", "B2", "B3", "C1", "C2", "C3"] {
+            let a = parse_area(at) ?? Area.cell(0, 0)
+            assert x.input_at(0, a.r0, a.c0) == b.input_at(0, a.r0, a.c0)
+            assert x.shown_at(0, a.r0, a.c0) == b.shown_at(0, a.r0, a.c0)
+        }
+        assert x.shown_at(1, 0, 0) == "12.5%"
+        let st = x.style_of(x.sheets[0].style(0, 0))
+        assert st.bold && st.fill == 0xff3e9b55 && st.align == 2 && st.lines == 8
+        assert !x.style_of(x.sheets[0].style(1, 0)).bold
+        assert x.sheets[0].freeze_rows == 1
+        assert x.sheets[0].freeze_cols == 1
+        assert x.sheets[0].merged(5, 2).name() == "A5:C6"
+    }
+}
+
+test "changes to a file that was read are kept at each save" {
+    provide { std.tasks.PoolTasks } {
+        let b = Book.new()
+        for i in 1..6 { type_in(mut b, 0, "A${i}", "${i}") }
+        type_in(mut b, 0, "B1", "=SUM(A1:A5)")
+        let x = again(mut b)
+        assert x.insert_rows(0, 1, 2)
+        type_in(mut x, 0, "A2", "10")
+        let y = again(mut x)
+        assert y.input_at(0, 0, 1) == "=SUM(A1:A7)"
+        assert y.shown_at(0, 0, 1) == "25"
+        // The same book again, after more changes and an undo.
+        let _ = x.unstep(false)
+        x.rename_sheet(0, "New")
+        let z = again(mut x)
+        assert z.sheets[0].name == "New"
+        assert z.shown_at(0, 0, 1) == "15"
+        assert z.used_rows() == 7
+    }
+}
+
+priv fn Book.used_rows(b: Book) -> u32 { b.sheets[0].used().0 }
+
+test "what is not a workbook gives a reason" {
+    provide { std.tasks.PoolTasks } {
+        assert read_xlsx(std.bytes.of_str("not a zip"), 45000.0, false) is .Err(_)
+        assert read_xlsx(Vec.new(), 45000.0, false) is .Err(_)
+    }
+}

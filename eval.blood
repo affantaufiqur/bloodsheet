@@ -1,0 +1,297 @@
+/// Works out the value of a formula's tree.
+namespace bloodsheet
+
+/// What a part of a formula gives: one value, cells of a sheet (by its place), or a block of values.
+pub enum Val {
+    One(Value)
+    Cells { sheet: u64, area: Area }
+    Grid { rows: u32, cols: u32, cells: Vec<Value> }
+}
+
+/// Where a formula is, and what it holds while it is worked out.
+pub struct Ctx {
+    pub sheet: u64 = 0
+    pub row: u32 = 0
+    pub col: u32 = 0
+    pub seed: u64 = 1
+    pub vars: Vec<Val> = []
+    /// Formulas that have to be calculated before this one: sheet and place.
+    pub blocked: Vec<(u64, u64)> = []
+    /// Whether an operation on a block works on each of its cells, or on the one beside the formula.
+    pub blocks: bool = true
+    /// Columns that lookups went through.
+    pub index: Vec<Index> = []
+}
+
+pub fn Ctx.start(mut c: Ctx, b: Book, sheet: u64, f: u64) {
+    c.sheet = sheet
+    c.row = b.sheets[sheet].forms[f].row
+    c.col = b.sheets[sheet].forms[f].col
+    c.blocks = b.sheets[sheet].forms[f].multi
+    c.vars.clear()
+    c.blocked.clear()
+}
+
+pub fn bad(f: Fault) -> Val { .One(.Bad(f)) }
+pub fn num(n: f64) -> Val { .One(if std.f64.is_finite(n) { .Num(n) } else { .Bad(.Num) }) }
+pub fn words(s: str) -> Val { .One(.Text(s.clone())) }
+pub fn yes(v: bool) -> Val { .One(.Bool(v)) }
+
+pub fn Val.size(v: Val, b: Book) -> (u32, u32) {
+    match v {
+        .One(_) => (1, 1)
+        .Cells { sheet, area } => {
+            let a = clip(b, sheet, area)
+            (a.rows(), a.cols())
+        }
+        .Grid { rows, cols, .. } => (rows, cols)
+    }
+}
+
+/// The part of an area that has rows, at least one cell. All the rest is empty.
+pub fn clip(b: Book, sheet: u64, a: Area) -> Area {
+    let s = b.sheets[sheet]
+    let whole = a.r0 == 0 && a.r1 == MAX_ROWS - 1
+    let wide = a.c0 == 0 && a.c1 == MAX_COLS - 1
+    if !whole && !wide { return a }
+    let r1 = if whole { std.num.max(s.rows.len().to_u32(), 1) - 1 } else { a.r1 }
+    let c1 = if wide {
+        let n: u64 = 1
+        if s.extent_known { n = std.num.max(n, s.extent.1.to_u64()) } else { n = std.num.max(n, s.used().1.to_u64()) }
+        n.to_u32() - 1
+    } else { a.c1 }
+    Area { r0: a.r0, c0: a.c0, r1, c1 }
+}
+
+/// The value at a place in a block. A single row, column or value repeats.
+pub fn Val.at(v: Val, b: Book, i: u32, j: u32) -> Value {
+    match v {
+        .One(x) => x.clone()
+        .Cells { sheet, area } => {
+            let r = if area.r0 == area.r1 { area.r0 } else { area.r0 + i }
+            let c = if area.c0 == area.c1 { area.c0 } else { area.c0 + j }
+            if r > area.r1 || c > area.c1 { return .Bad(.Na) }
+            b.sheets[sheet].value(r, c)
+        }
+        .Grid { rows, cols, cells } => {
+            let r = if rows == 1 { 0 } else { i }
+            let c = if cols == 1 { 0 } else { j }
+            if r >= rows || c >= cols { return .Bad(.Na) }
+            cells[r.to_u64() * cols.to_u64() + c.to_u64()].clone()
+        }
+    }
+}
+
+/// All values, row by row.
+pub fn Val.cells(v: Val, b: Book) -> Vec<Value> {
+    let (rows, cols) = v.size(b)
+    let out: Vec<Value> = Vec.with_capacity(rows.to_u64() * cols.to_u64())
+    if v is .Cells { sheet, area } {
+        let from = area.c0.to_u64()
+        b.sheets[sheet].each_row(area.r0.to_u64(), area.r1.to_u64() + 1) { r, row =>
+            let i = r - area.r0.to_u64()
+            b.sheets[sheet].scan_row(row, from, from + cols.to_u64(), true) { c, x =>
+                while out.len() < i * cols.to_u64() + c - from { out.push(.Empty) }
+                out.push(x.v.clone())
+                true
+            }
+            true
+        }
+        while out.len() < rows.to_u64() * cols.to_u64() { out.push(.Empty) }
+        return out
+    }
+    for i in 0..rows { for j in 0..cols { out.push(v.at(b, i, j)) } }
+    out
+}
+
+/// One value: of a column of cells the one in the formula's row, of a row the one in its column.
+pub fn Val.single(v: Val, b: Book, r: u32, c: u32) -> Value {
+    match v {
+        .One(x) => x.clone()
+        .Cells { sheet, area } => {
+            if area.is_cell() { return b.sheets[sheet].value(area.r0, area.c0) }
+            if area.c0 == area.c1 && r >= area.r0 && r <= area.r1 { return b.sheets[sheet].value(r, area.c0) }
+            if area.r0 == area.r1 && c >= area.c0 && c <= area.c1 { return b.sheets[sheet].value(area.r0, c) }
+            .Bad(.Value)
+        }
+        .Grid { cells, .. } => cells[0].clone()
+    }
+}
+
+priv fn is_one(v: Val) -> bool {
+    match v {
+        .One(_) => true
+        .Cells { area, .. } => area.is_cell()
+        .Grid { rows, cols, .. } => rows == 1 && cols == 1
+    }
+}
+
+pub fn one(b: Book, mut c: Ctx, nodes: Vec<Node>, at: u32) -> Value needs { std.tasks.Tasks } {
+    let v = eval(b, mut c, nodes, at)
+    if is_one(v) { return v.at(b, 0, 0) }
+    v.single(b, c.row, c.col)
+}
+
+/// Runs `f` on every value there is, but not on the empty cells past the end of a row.
+pub fn Val.each(v: Val, b: Book, f: (Value) -> ()) {
+    match v {
+        .One(x) => f(x)
+        .Grid { cells, .. } => for x in cells { f(x) }
+        .Cells { sheet, area } => {
+            let s = b.sheets[sheet]
+            s.each_row(area.r0.to_u64(), area.r1.to_u64() + 1) { _, row =>
+                s.scan_row(row, area.c0.to_u64(), area.c1.to_u64() + 1, true) { _, x =>
+                    f(x.v)
+                    true
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Notes formulas in these cells that wait, for a formula that finds out late what it reads.
+priv fn need(b: Book, mut c: Ctx, sheet: u64, area: Area) {
+    let s = b.sheets[sheet]
+    for k in area.c0.to_u64()..std.num.min(area.c1.to_u64() + 1, s.in_col.len()) {
+        s.each_mark(area.r0.to_u64(), area.r1.to_u64() + 1, k) { m =>
+            let f = (m & ~FILLED).to_u64() - 1
+            if !(s.forms[f].state is .Clean) { c.blocked.push((sheet, f)) }
+        }
+    }
+}
+
+pub fn eval(b: Book, mut c: Ctx, nodes: Vec<Node>, at: u32) -> Val needs { std.tasks.Tasks } {
+    match nodes[at.to_u64()] {
+        .Lit(v) => .One(v.clone())
+        .Missing => .One(.Empty)
+        .Cells { sheet, area } => match b.index(sheet) { .Some(i) => .Cells { sheet: i, area }, .None => bad(.Ref) }
+        .Filled { sheet, r, c: k } => {
+            let .Some(i) = b.index(sheet) else { return bad(.Ref) }
+            let s = b.sheets[i]
+            let .Some(x) = s.cell(r, k) else { return bad(.Ref) }
+            if x.f == 0 || x.f & FILLED != 0 { return bad(.Ref) }
+            let f = x.f.to_u64() - 1
+            .Cells { sheet: i, area: Area { r0: r, c0: k, r1: r + s.forms[f].rows - 1, c1: k + s.forms[f].cols - 1 } }
+        }
+        .Grid { rows, cols, cells } => .Grid { rows, cols, cells: cells.clone() }
+        .Neg(x) => {
+            let v = eval(b, mut c, nodes, x)
+            lift1(b, c, v) { a => match a.number() { .Ok(n) => Value.Num(0.0 - n), .Err(e) => .Bad(e) } }
+        }
+        .Percent(x) => {
+            let v = eval(b, mut c, nodes, x)
+            lift1(b, c, v) { a => match a.number() { .Ok(n) => Value.Num(n / 100.0), .Err(e) => .Bad(e) } }
+        }
+        .One(x) => {
+            let v = eval(b, mut c, nodes, x)
+            .One(v.single(b, c.row, c.col))
+        }
+        .Bin { op, a, b: y } => {
+            let l = eval(b, mut c, nodes, a)
+            let r = eval(b, mut c, nodes, y)
+            if is_one(l) && is_one(r) {
+                // Without a copy of a text to compare it, where it lies in a cell.
+                return .One(operate(op, l.at(b, 0, 0), r.at(b, 0, 0)))
+            }
+            if !c.blocks { return .One(operate(op, l.single(b, c.row, c.col), r.single(b, c.row, c.col))) }
+            let (r1, c1) = l.size(b)
+            let (r2, c2) = r.size(b)
+            let rows = std.num.max(r1, r2)
+            let cols = std.num.max(c1, c2)
+            let cells: Vec<Value> = Vec.with_capacity(rows.to_u64() * cols.to_u64())
+            for i in 0..rows { for j in 0..cols { cells.push(operate(op, l.at(b, i, j), r.at(b, i, j))) } }
+            .Grid { rows, cols, cells }
+        }
+        .Var(i) => if i.to_u64() < c.vars.len() { c.vars[i.to_u64()].clone() } else { bad(.Name) }
+        .Call { f, args } => call(b, mut c, nodes, f, args)
+    }
+}
+
+priv fn lift1(b: Book, c: Ctx, v: Val, f: (Value) -> Value) -> Val {
+    if is_one(v) { return .One(f(v.at(b, 0, 0))) }
+    if !c.blocks { return .One(f(v.single(b, c.row, c.col))) }
+    let (rows, cols) = v.size(b)
+    let cells: Vec<Value> = []
+    for i in 0..rows { for j in 0..cols { cells.push(f(v.at(b, i, j))) } }
+    .Grid { rows, cols, cells }
+}
+
+/// A difference that only comes from the way computers write fractions is no difference.
+priv fn settle(sum: f64, a: f64) -> f64 { if sum != 0.0 && std.f64.abs(sum) < std.f64.abs(a) * 4e-16 { 0.0 } else { sum } }
+
+priv fn operate(op: Op, a: Value, b: Value) -> Value {
+    if a is .Bad(e) { return .Bad(e) }
+    if b is .Bad(e) { return .Bad(e) }
+    match op {
+        .Join => return .Text("${a.text()}${b.text()}")
+        .Eq => return .Bool(a.compare(b) is .Equal)
+        .Ne => return .Bool(!(a.compare(b) is .Equal))
+        .Lt => return .Bool(a.compare(b) is .Less)
+        .Le => return .Bool(!(a.compare(b) is .Greater))
+        .Gt => return .Bool(a.compare(b) is .Greater)
+        .Ge => return .Bool(!(a.compare(b) is .Less))
+        _ => {}
+    }
+    let .Ok(x) = a.number() else { return .Bad(.Value) }
+    let .Ok(y) = b.number() else { return .Bad(.Value) }
+    let v = match op {
+        .Add => settle(x + y, x)
+        .Sub => settle(x - y, x)
+        .Mul => x * y
+        .Div => {
+            if y == 0.0 { return .Bad(.Div) }
+            x / y
+        }
+        _ => {
+            if x == 0.0 && y == 0.0 { return .Bad(.Num) }
+            if x == 0.0 && y < 0.0 { return .Bad(.Div) }
+            power(x, y)
+        }
+    }
+    if std.f64.is_finite(v) { .Num(v) } else { .Bad(.Num) }
+}
+
+/// `x` to the power `y`: exact for whole powers of whole numbers.
+pub fn power(x: f64, y: f64) -> f64 {
+    if std.f64.floor(y) == y && y >= 0.0 && y <= 64.0 {
+        let v = 1.0
+        for _ in 0..y.to_u64() { v *= x }
+        return v
+    }
+    std.f64.pow(x, y)
+}
+
+priv fn call(b: Book, mut c: Ctx, nodes: Vec<Node>, place: u32, args: Vec<u32>) -> Val needs { std.tasks.Tasks } {
+    let f = FUNCTIONS[place.to_u64()].id
+    if !FUNCTIONS[place.to_u64()].single { return special(b, mut c, nodes, f, args) }
+    let vals: Vec<Val> = Vec.with_capacity(args.len())
+    let all_one = true
+    for a in args {
+        let v = eval(b, mut c, nodes, a)
+        if !is_one(v) { all_one = false }
+        vals.push(v)
+    }
+    if all_one || !c.blocks {
+        let xs: Vec<Value> = Vec.with_capacity(vals.len())
+        for v in vals { xs.push(if is_one(v) { v.at(b, 0, 0) } else { v.single(b, c.row, c.col) }) }
+        return .One(simple(b, f, xs))
+    }
+    let rows: u32 = 1
+    let cols: u32 = 1
+    for v in vals {
+        let (r, k) = v.size(b)
+        rows = std.num.max(rows, r)
+        cols = std.num.max(cols, k)
+    }
+    let cells: Vec<Value> = []
+    let xs: Vec<Value> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            xs.clear()
+            for v in vals { xs.push(v.at(b, i, j)) }
+            cells.push(simple(b, f, xs))
+        }
+    }
+    .Grid { rows, cols, cells }
+}

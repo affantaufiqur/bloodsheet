@@ -1,0 +1,1200 @@
+/// What a person or an agent does to a book: each of these is one step that can be undone.
+namespace bloodsheet
+
+// Typing
+
+/// A text for a cell, as a person types it.
+pub struct Entry { pub r: u32, pub c: u32, pub text: str }
+
+/// Why a formula cannot be used, or `None` if it can.
+pub fn Book.check_input(b: Book, si: u64, text: str) -> Option<str> {
+    if !is_formula(text) { return .None }
+    parse_formula(cut(text, 1, text.len()), b.sheets[si].id, b.scope()).wrong.clone()
+}
+
+priv fn is_formula(text: str) -> bool { text.len() > 1 && text.byte(0) == '=' }
+
+/// What typing a text into a cell makes of it.
+priv fn typed_put(mut b: Book, si: u64, scope: Scope, e: Entry) -> Put {
+    let was = b.sheets[si].style(e.r, e.c)
+    let st = b.style_of(was)
+    let format = st.format.to_u64()
+    let put = Put { r: e.r, c: e.c, s: was }
+    if e.text.is_empty() { return put }
+    if b.formats[format].is_text() && !is_formula(e.text) {
+        put.v = .Text(e.text.clone())
+        return put
+    }
+    if e.text.byte(0) == '\'' {
+        put.v = .Text(cut(e.text, 1, e.text.len()))
+        return put
+    }
+    let code = ""
+    if is_formula(e.text) {
+        let src = tidy_formula(cut(e.text, 1, e.text.len()).trim())
+        if st.format == 0 { code = b.result_format(si, parse_formula(src, b.sheets[si].id, scope)) }
+        put.src = .Some(src)
+    } else {
+        let t = read_typed(e.text, b.day_first)
+        put.v = t.v.clone()
+        code = t.code.clone()
+        if !(t.v is .Num(_)) { return put }
+    }
+    let f = b.formats[format].is_date()
+    if st.format == 0 || !b.formats[format].shows_number() || (!code.is_empty() && !is_formula(e.text) && NumFmt.parse(code).is_date() != f) {
+        st.format = b.format_id(code)
+        if st.format != b.style_of(was).format { put.s = b.intern(st) }
+    }
+    put
+}
+
+/// The number format for the result of a formula: a sum of money is money.
+priv fn Book.result_format(b: Book, si: u64, p: Parsed) -> str { if p.nodes.is_empty() { "" } else { b.format_of(p.nodes, p.root, 0) } }
+
+priv fn Book.format_of(b: Book, nodes: Vec<Node>, at: u32, deep: u64) -> str {
+    if deep > 20 { return "" }
+    match nodes[at.to_u64()] {
+        .Cells { sheet, area } => {
+            let .Some(i) = b.index(sheet) else { return "" }
+            let f = b.style_of(b.sheets[i].style(area.r0, area.c0)).format.to_u64()
+            // The first cell may be a title.
+            if f == 0 && area.r1 > area.r0 { f = b.style_of(b.sheets[i].style(area.r0 + 1, area.c0)).format.to_u64() }
+            if b.formats[f].is_text() || !b.formats[f].shows_number() { "" } else { b.formats[f].code.clone() }
+        }
+        .Neg(x) | .One(x) => b.format_of(nodes, x, deep + 1)
+        .Bin { op, a, b: z } => {
+            let x = b.format_of(nodes, a, deep + 1)
+            let y = b.format_of(nodes, z, deep + 1)
+            let dx = NumFmt.parse(x).is_date()
+            let dy = NumFmt.parse(y).is_date()
+            match op {
+                .Add | .Sub => if dx && dy { if op is .Sub { "" } else { x } } else if dx || !x.is_empty() { x } else { y }
+                .Mul => if dx || dy { "" } else if NumFmt.parse(x).is_percent() || x.is_empty() { if NumFmt.parse(y).is_percent() { "" } else { y } } else { x }
+                .Div => if dx || dy || !y.is_empty() { "" } else { x }
+                _ => ""
+            }
+        }
+        .Call { f, args } => match FUNCTIONS[f.to_u64()].id {
+            .Sum | .Average | .Min | .Max | .Median | .Round | .Roundup | .Rounddown | .Abs | .Iferror | .Ifna | .Large | .Small | .Sumif | .Averageif | .Sumifs | .Averageifs | .Maxifs | .Minifs | .Index | .Filter | .Sort | .Unique => {
+                if args.is_empty() { return "" }
+                let last = FUNCTIONS[f.to_u64()].id is .Sumif | .Averageif
+                b.format_of(nodes, if last && args.len() > 2 { args[2] } else { args[0] }, deep + 1)
+            }
+            .Subtotal => if args.len() > 1 { b.format_of(nodes, args[1], deep + 1) } else { "" }
+            .If => if args.len() > 1 { b.format_of(nodes, args[1], deep + 1) } else { "" }
+            .Xlookup => if args.len() > 2 { b.format_of(nodes, args[2], deep + 1) } else { "" }
+            .Today | .Date | .Edate | .Eomonth | .Workday | .Datevalue => if b.day_first { "d/m/yyyy" } else { "m/d/yyyy" }
+            .Now => if b.day_first { "d/m/yyyy h:mm" } else { "m/d/yyyy h:mm" }
+            .Time | .Timevalue => "h:mm"
+            .Pmt | .Fv | .Pv | .Ipmt | .Ppmt => "#,##0.00"
+            .Irr | .Xirr | .Rate => "0.00%"
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn span_of(puts: Vec<Put>) -> Area {
+    let a = Area.cell(puts[0].r, puts[0].c)
+    for p in puts { a = a.join(Area.cell(p.r, p.c)) }
+    a
+}
+
+/// Types texts into cells. If a formula is wrong nothing changes, and the answer says why.
+pub fn Book.enter(mut b: Book, si: u64, items: Vec<Entry>, label: str) -> Option<str> needs { std.tasks.Tasks } {
+    if items.is_empty() { return .None }
+    let scope = b.scope()
+    let id = b.sheets[si].id
+    let puts: Vec<Put> = []
+    for e in items {
+        if e.r >= b.sheets[si].limit() || e.c >= MAX_COLS { return .Some("${cell_name(e.r, e.c)} is outside of the sheet.") }
+        if is_formula(e.text) && parse_formula(cut(e.text, 1, e.text.len()), id, scope).wrong is .Some(why) { return .Some("${cell_name(e.r, e.c)}: ${why}") }
+        puts.push(typed_put(mut b, si, scope, e))
+    }
+    let a = span_of(puts)
+    let since = b.undo.len()
+    b.step(label, id, a, [.Cells { sheet: id, puts }])
+    b.make_room(si, items)
+    b.fuse(since, label)
+    .None
+}
+
+/// About how wide a text is in the usual font.
+pub fn about_wide(s: str) -> f64 {
+    let w: f64 = 0.0
+    for c in s.chars() {
+        w += if c == ' ' || c == '.' || c == ',' || c == ':' || c == 'i' || c == 'l' || c == '\'' { 4.0 } else if c == '-' || c == '/' || c == 't' || c == 'r' || c == 'f' { 6.0 } else if c >= 0x2e80 { 13.0 } else { 8.1 }
+    }
+    w
+}
+
+/// Widens columns of the usual width in which a new date or amount would show as `####`.
+priv fn Book.make_room(mut b: Book, si: u64, items: Vec<Entry>) needs { std.tasks.Tasks } {
+    let wide: Vec<(u32, f64)> = []
+    for i in 0..std.num.min(items.len(), 5_000) {
+        let (r, c) = (items[i].r, items[i].c)
+        let s = b.sheets[si]
+        if c.to_u64() < s.cols.len() && s.cols[c.to_u64()].w > 0.0 { continue }
+        if !(s.value(r, c) is .Num(_)) || b.style_of(s.style(r, c)).format == 0 { continue }
+        let need = about_wide(b.shown_at(si, r, c)) + 13.0
+        if need <= s.col_w.to_f64() { continue }
+        let known = false
+        for k in 0..wide.len() { if wide[k].0 == c { known = true; if need > wide[k].1 { wide[k] = (c, need) } } }
+        if !known { wide.push((c, need)) }
+    }
+    for x in wide { b.set_cols(si, x.0, x.0, "Column Width") { y, _ => y.w = std.f64.min(x.1, 240.0).to_f32() } }
+}
+
+/// Gives the columns of a file without widths room for what its first rows have.
+pub fn Book.fit_first(mut b: Book) {
+    let s = b.sheets[0]
+    let wide: Vec<f64> = []
+    let n = std.num.min(s.rows.len(), 300)
+    for r in 0..n {
+        for c in 0..s.row_len(s.row_at(r)) {
+            while wide.len() <= c { wide.push(0.0) }
+            wide[c] = std.f64.max(wide[c], about_wide(b.shown_at(0, r.to_u32(), c.to_u32())) + 13.0)
+        }
+    }
+    let usual = b.sheets[0].col_w.to_f64()
+    let cols: Vec<Col> = []
+    for w in wide { cols.push(Col { w: if w > usual { std.f64.min(w, 320.0).to_f32() } else { 0.0 } }) }
+    b.sheets[0].cols = cols
+}
+
+/// The part of an area that has rows and columns with something in them, looks included.
+pub fn Sheet.within(s: Sheet, a: Area) -> Option<Area> {
+    let r1 = std.num.min(a.r1.to_u64() + 1, s.rows.len())
+    if r1 <= a.r0.to_u64() { return .None }
+    let cols: u64 = 0
+    // Lines of the file are never wider than the widest of them.
+    if a.c0 < s.text_cols { cols = s.text_cols.to_u64() }
+    if a.c1.to_u64() >= cols {
+        s.each_row(a.r0.to_u64(), r1) { _, row =>
+            if row.plain_line() is .None { cols = std.num.max(cols, s.row_len(row)) }
+            true
+        }
+    }
+    let c1 = std.num.min(a.c1.to_u64() + 1, cols)
+    if c1 <= a.c0.to_u64() { return .None }
+    .Some(Area { r0: a.r0, c0: a.c0, r1: r1.to_u32() - 1, c1: c1.to_u32() - 1 })
+}
+
+/// Empties cells but keeps their looks.
+pub fn Book.clear(mut b: Book, si: u64, areas: Vec<Area>) needs { std.tasks.Tasks } {
+    let puts: Vec<Put> = []
+    for whole_ in areas {
+        let .Some(a) = b.sheets[si].within(whole_) else { continue }
+        for r in a.r0..a.r1 + 1 {
+            for c in a.c0..a.c1 + 1 {
+                if b.sheets[si].cell(r, c) is .Some(x) && (!(x.v is .Empty) || x.f != 0) && x.f & FILLED == 0 { puts.push(Put { r, c, s: x.s }) }
+            }
+        }
+    }
+    if puts.is_empty() { return }
+    let id = b.sheets[si].id
+    b.step("Clear", id, areas[0], [.Cells { sheet: id, puts }])
+}
+
+// Looks
+
+priv fn new_look(mut b: Book, mut known: Map<u32, u32>, old: u32, change: (mut Style) -> ()) -> u32 {
+    if known.lookup(old) is .Some(x) { return x }
+    let st = b.style_of(old)
+    change(mut st)
+    let x = b.intern(st)
+    known.put(old, x)
+    x
+}
+
+/// Changes the look of cells. Whole columns and rows keep it for cells to come.
+pub fn Book.restyle(mut b: Book, si: u64, areas: Vec<Area>, label: str, change: (mut Style) -> ()) needs { std.tasks.Tasks } {
+    if areas.is_empty() { return }
+    let id = b.sheets[si].id
+    let puts: Vec<Tint> = []
+    let heights: Vec<Height> = []
+    let look = b.look(si)
+    let cols = b.sheets[si].cols.clone()
+    let any_col = false
+    let known: Map<u32, u32> = Map.new()
+    // Columns of a CSV file change their looks as a whole. Rows above the areas then stand for themselves.
+    let n = b.sheets[si].rows.len()
+    let dyes = b.sheets[si].dyes.clone()
+    let holds: u32 = 0
+    if !b.sheets[si].text.is_empty() && n > 4096 { for a in areas { if a.r0 <= 1024 && a.r1.to_u64() + 1 >= n { holds = std.num.max(holds, a.r0) } } }
+    let any_dye = false
+    for a in areas {
+        let all_rows = a.r0 == 0 && a.r1 == MAX_ROWS - 1
+        let all_cols = a.c0 == 0 && a.c1 == MAX_COLS - 1
+        if all_rows {
+            any_col = true
+            while cols.len() <= a.c1.to_u64() { cols.push(Col {}) }
+            for c in a.c0.to_u64()..a.c1.to_u64() + 1 { cols[c].s = new_look(mut b, mut known, cols[c].s, change) }
+        } else if all_cols {
+            for r in a.r0..a.r1 + 1 {
+                let h = b.sheets[si].height_of(r)
+                heights.push(Height { s: new_look(mut b, mut known, h.s, change), ..h })
+            }
+        }
+        if !b.sheets[si].text.is_empty() && n > 4096 && a.r0 <= 1024 && a.r1.to_u64() + 1 >= n {
+            any_dye = true
+            for c in a.c0.to_u64()..std.num.min(a.c1.to_u64() + 1, if all_rows { std.num.max(b.sheets[si].text_cols.to_u64(), dyes.len()) } else { MAX_COLS.to_u64() }) {
+                while dyes.len() <= c { dyes.push(Dye {}) }
+                let olds: Vec<u32> = [0]
+                for x in b.sheets[si].seen.styles { if !olds.contains(x) { olds.push(x) } }
+                let new = Dye {}
+                for x in olds { new.swaps.push((x, new_look(mut b, mut known, dyes[c].of(x), change))) }
+                if dyes[c].bare != 0 { new.bare = new_look(mut b, mut known, dyes[c].bare, change) } else if !all_rows {
+                    new.bare = new_look(mut b, mut known, if c < b.sheets[si].cols.len() { b.sheets[si].cols[c].s } else { 0 }, change)
+                }
+                dyes[c] = new
+            }
+            // The rows that are not only in the file.
+            let first = puts.len()
+            let own: Vec<u32> = []
+            let k = b.sheets[si].rows.part_of(a.r0.to_u64())
+            while k < b.sheets[si].rows.parts.len() {
+                let from = b.sheets[si].rows.starts[k]
+                let to = from + b.sheets[si].rows.parts[k].n
+                if from < holds.to_u64() || b.sheets[si].rows.parts[k].open() {
+                    b.sheets[si].each_row(std.num.max(from, a.r0.to_u64()), to) { r, row =>
+                        if r < holds.to_u64() || row.plain_line() is .None { own.push(r.to_u32()) }
+                        true
+                    }
+                }
+                k += 1
+            }
+            if !all_rows { for r in n.to_u32()..a.r1 + 1 { own.push(r) } }
+            for r in own {
+                if all_rows {
+                    b.sheets[si].scan(r.to_u64(), a.c0.to_u64(), a.c1.to_u64() + 1, false) { c, x =>
+                        if !(x.s == 0 && x.v is .Empty && x.f == 0) { puts.push(Tint { r, c: c.to_u32(), s: x.s }) }
+                        true
+                    }
+                } else { for c in a.c0..a.c1 + 1 { puts.push(Tint { r, c, s: b.sheets[si].style(r, c) }) } }
+            }
+            for i in first..puts.len() { puts[i].s = new_look(mut b, mut known, puts[i].s, change) }
+            continue
+        }
+        if all_rows || all_cols {
+            let .Some(some) = b.sheets[si].within(a) else { continue }
+            for r in some.r0..some.r1 + 1 {
+                for c in some.c0..some.c1 + 1 {
+                    let .Some(x) = b.sheets[si].cell(r, c) else { continue }
+                    if x.s == 0 && x.v is .Empty && x.f == 0 { continue }
+                    let old = x.s
+                    puts.push(Tint { r, c, s: new_look(mut b, mut known, old, change) })
+                }
+            }
+            continue
+        }
+        for r in a.r0..a.r1 + 1 {
+            for c in a.c0..a.c1 + 1 {
+                let old = b.sheets[si].style(r, c)
+                puts.push(Tint { r, c, s: new_look(mut b, mut known, old, change) })
+            }
+        }
+    }
+    let changes: Vec<Change> = []
+    if !heights.is_empty() { changes.push(.Heights { sheet: id, list: heights }) }
+    if any_dye {
+        let held: Vec<Tint> = []
+        for r in 0..holds { held.push(Tint { r, c: 0, s: b.sheets[si].style(r, 0) }) }
+        if !held.is_empty() { changes.push(.Looks { sheet: id, list: held }) }
+        changes.push(.Dyes { sheet: id, dyes })
+    }
+    if any_col && look is .Look { sheet, merges, freeze_rows, freeze_cols, name, hidden, filter, .. } {
+        changes.push(.Look { sheet, cols, merges: merges.clone(), freeze_rows, freeze_cols, name: name.clone(), hidden, filter })
+    }
+    if !puts.is_empty() { changes.push(.Looks { sheet: id, list: puts }) }
+    b.step(label, id, areas[0], changes)
+}
+
+pub fn Book.set_format(mut b: Book, si: u64, areas: Vec<Area>, code: str) needs { std.tasks.Tasks } {
+    let id = b.format_id(code)
+    b.restyle(si, areas, "Number Format") { st => st.format = id }
+}
+
+/// Shows one digit more or less after the point.
+pub fn Book.more_decimals(mut b: Book, si: u64, areas: Vec<Area>, at: (u32, u32), by: i64) needs { std.tasks.Tasks } {
+    let st = b.style_of(b.sheets[si].style(at.0, at.1))
+    let f = b.formats[st.format.to_u64()].code.clone()
+    let have = b.formats[st.format.to_u64()].decimals().to_i64()
+    if st.format == 0 {
+        // As many digits as the number shows now.
+        let shown = b.shown_at(si, at.0, at.1)
+        f = "0"
+        if (try shown.find(".")).ok() is .Some(i) { have = (shown.len() - i - 1).to_i64() }
+    }
+    if b.formats[st.format.to_u64()].is_date() || b.formats[st.format.to_u64()].is_text() { return }
+    let n = std.num.max(have + by, 0).to_u64()
+    b.set_format(si, areas, with_decimals(f, std.num.min(n, 15)))
+}
+
+/// A number format with this many digits after the point in each of its parts.
+pub fn with_decimals(code: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    let quoted = false
+    let square = false
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '"' { quoted = !quoted }
+        if c == '[' { square = true }
+        if c == ']' { square = false }
+        let place = !quoted && !square && (c == '0' || c == '#' || c == '?')
+        if !place {
+            out.push(cut(code, i, i + char_len(code, i)))
+            i += char_len(code, i)
+            continue
+        }
+        while i < code.len() && (code.byte(i) == '0' || code.byte(i) == '#' || code.byte(i) == '?' || (code.byte(i) == ',' && i + 1 < code.len() && (code.byte(i + 1) == '0' || code.byte(i + 1) == '#'))) {
+            out.push(cut(code, i, i + 1))
+            i += 1
+        }
+        if i < code.len() && code.byte(i) == '.' {
+            i += 1
+            while i < code.len() && (code.byte(i) == '0' || code.byte(i) == '#' || code.byte(i) == '?') { i += 1 }
+        }
+        if n > 0 { out.push(".${"0".repeat(n)}") }
+    }
+    out
+}
+
+// Rows and columns
+
+/// Changes the formulas and names of the book, with `f` given the formula and the name of its sheet.
+priv fn Book.rewrite(b: Book, mut changes: Vec<Change>, f: (str, str) -> str) {
+    let list: Vec<NewSource> = []
+    for s in b.sheets {
+        for i in 0..s.forms.len() {
+            if !s.forms[i].live { continue }
+            let new = f(s.forms[i].src, s.name)
+            if new != s.forms[i].src { list.push(NewSource { sheet: s.id, f: i.to_u32() + 1, src: new }) }
+        }
+    }
+    if !list.is_empty() { changes.push(.Formulas { list }) }
+    let names: Vec<Defined> = []
+    let other = false
+    for n in b.names {
+        let new = f(n.src, "")
+        if new != n.src { other = true }
+        names.push(Defined { name: n.name.clone(), src: new, sheet: n.sheet, attrs: n.attrs.clone() })
+    }
+    if other { changes.push(.Names { names }) }
+}
+
+/// The changes around a splice: formulas before it, merged cells and the like after it.
+priv fn Book.around(b: Book, si: u64, by: Splice, move middle: Change) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let name = b.sheets[si].name.clone()
+    b.rewrite(mut changes) { src, home => splice_formula(src, home, name, by) }
+    changes.push(move middle)
+    let s = b.sheets[si]
+    let merges: Vec<Area> = []
+    for m in s.merges { if by.area(m) is .Some(a) && !a.is_cell() { merges.push(a) } }
+    let filter: Option<Area> = .None
+    if s.filter is .Some(a) { filter = by.area(a) }
+    changes.push(.Marks { sheet: s.id, merges, filter
+        freeze_rows: if by.rows { spliced_count(s.freeze_rows, by) } else { s.freeze_rows }
+        freeze_cols: if by.rows { s.freeze_cols } else { spliced_count(s.freeze_cols, by) } })
+    changes
+}
+
+priv fn spliced_count(n: u32, by: Splice) -> u32 {
+    if by.at >= n { return n }
+    if by.count > 0 { return (n.to_i64() + by.count).to_u32() }
+    let gone = std.num.min(n.to_i64() - by.at.to_i64(), 0 - by.count)
+    (n.to_i64() - gone).to_u32()
+}
+
+pub fn Book.insert_rows(mut b: Book, si: u64, at: u32, count: u32) -> bool needs { std.tasks.Tasks } {
+    let s = b.sheets[si]
+    if s.rows.len() + count.to_u64() > s.limit().to_u64() || at + count > s.limit() { return false }
+    let id = s.id
+    // New rows look like the one above, or like the first if there is none.
+    let from = if at > 0 { at - 1 } else { 0 }
+    let line: Vec<Cell> = []
+    let look: u32 = 0
+    if at > 0 && from.to_u64() < s.rows.len() {
+        for x in s.line(from.to_u64(), 0, s.row_len(s.row_at(from.to_u64()))) { line.push(Cell { s: x.s }) }
+        look = s.row_look(from.to_u64()).s
+    }
+    let rows = no_rows()
+    let one = new_row(mut b.sheets[si], line, look)
+    for _ in 0..count { rows.push(one) }
+    let changes = b.around(si, Splice { rows: true, at, count: count.to_i64() }, .AddRows { sheet: id, at, rows })
+    b.step("Insert Rows", id, Area { r0: at, c0: 0, r1: at + count - 1, c1: MAX_COLS - 1 }, changes)
+    true
+}
+
+pub fn Book.insert_cols(mut b: Book, si: u64, at: u32, count: u32) -> bool needs { std.tasks.Tasks } {
+    let s = b.sheets[si]
+    let used = s.used().1
+    if used + count > MAX_COLS || at + count > MAX_COLS { return false }
+    let id = s.id
+    let cols: Vec<Col> = []
+    let like: Col = if at > 0 && (at - 1).to_u64() < s.cols.len() { s.cols[at.to_u64() - 1] } else { Col {} }
+    for _ in 0..count { cols.push(Col { hidden: false, level: 0, ..like }) }
+    let changes = b.around(si, Splice { rows: false, at, count: count.to_i64() }, .AddCols { sheet: id, at, cols, rows: no_rows(), width: 0 })
+    b.step("Insert Columns", id, Area { r0: 0, c0: at, r1: MAX_ROWS - 1, c1: at + count - 1 }, changes)
+    true
+}
+
+pub fn Book.delete_rows(mut b: Book, si: u64, at: u32, count: u32) needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    let changes = b.around(si, Splice { rows: true, at, count: 0 - count.to_i64() }, .CutRows { sheet: id, at, count })
+    b.step("Delete Rows", id, Area { r0: at, c0: 0, r1: at + count - 1, c1: MAX_COLS - 1 }, changes)
+}
+
+pub fn Book.delete_cols(mut b: Book, si: u64, at: u32, count: u32) needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    let changes = b.around(si, Splice { rows: false, at, count: 0 - count.to_i64() }, .CutCols { sheet: id, at, count, rows: no_rows(), width: 0 })
+    b.step("Delete Columns", id, Area { r0: 0, c0: at, r1: MAX_ROWS - 1, c1: at + count - 1 }, changes)
+}
+
+/// Sets widths, or hides and shows columns.
+pub fn Book.set_cols(mut b: Book, si: u64, from: u32, to: u32, label: str, change: (mut Col, u32) -> ()) needs { std.tasks.Tasks } {
+    let .Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden, filter } = b.look(si) else { return }
+    while cols.len() <= to.to_u64() { cols.push(Col {}) }
+    for c in from..to + 1 {
+        let x = cols[c.to_u64()]
+        change(mut x, c)
+        cols[c.to_u64()] = x
+    }
+    b.step(label, sheet, Area { r0: 0, c0: from, r1: MAX_ROWS - 1, c1: to }, [.Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden, filter }])
+}
+
+pub fn Book.set_rows(mut b: Book, si: u64, from: u32, to: u32, label: str, change: (mut Height) -> ()) needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    let list: Vec<Height> = []
+    let last = std.num.min(to, std.num.max(from + 100_000, b.sheets[si].rows.len().to_u32()))
+    for r in from..last + 1 {
+        let h = b.sheets[si].height_of(r)
+        change(mut h)
+        list.push(h)
+    }
+    b.step(label, id, Area { r0: from, c0: 0, r1: to, c1: MAX_COLS - 1 }, [.Heights { sheet: id, list }])
+}
+
+pub fn Sheet.height_of(s: Sheet, r: u32) -> Height {
+    let i = r.to_u64()
+    if i < s.rows.len() { Height { row: r, h: s.row_look(i).h, hidden: s.hides(i), s: s.row_look(i).s } } else { Height { row: r, h: 0.0, hidden: false, s: 0 } }
+}
+
+pub fn Book.freeze(mut b: Book, si: u64, rows: u32, cols: u32) needs { std.tasks.Tasks } {
+    let s = b.sheets[si]
+    let id = s.id
+    let change = Change.Marks { sheet: id, merges: s.merges.clone(), filter: s.filter, freeze_rows: rows, freeze_cols: cols }
+    b.step("Freeze", id, Area.cell(0, 0), [change])
+}
+
+/// Makes one cell of an area, or takes such cells apart.
+pub fn Book.merge(mut b: Book, si: u64, a: Area) needs { std.tasks.Tasks } {
+    let s = b.sheets[si]
+    let id = s.id
+    let merges: Vec<Area> = []
+    let had = false
+    for m in s.merges { if m.meets(a) { had = true } else { merges.push(m) } }
+    let changes: Vec<Change> = []
+    if !had && !a.is_cell() {
+        merges.push(a)
+        // Only the first cell keeps what it holds.
+        let puts: Vec<Put> = []
+        for r in a.r0..a.r1 + 1 { for c in a.c0..a.c1 + 1 { if (r != a.r0 || c != a.c0) && s.cell(r, c) is .Some(x) && (!(x.v is .Empty) || x.f != 0) { puts.push(Put { r, c, s: x.s }) } } }
+        if !puts.is_empty() { changes.push(.Cells { sheet: id, puts }) }
+    }
+    changes.push(.Marks { sheet: id, merges, filter: s.filter, freeze_rows: s.freeze_rows, freeze_cols: s.freeze_cols })
+    b.step(if had { "Unmerge Cells" } else { "Merge Cells" }, id, a, changes)
+}
+
+// Sorting and filtering
+
+@derive(Copy)
+pub struct SortKey { pub col: u32, pub falling: bool = false }
+
+/// Sorts the rows of an area. Formulas keep reading the cells of their own row.
+pub fn Book.sort(mut b: Book, si: u64, a: Area, by: Vec<SortKey>, label: str) needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    let order = b.sheets[si].sorted_rows(a, by, MOST_WORDS)
+    let same = true
+    for i in 0..order.len() { if order[i].to_u64() != i { same = false } }
+    if same { return }
+    let s = b.sheets[si]
+    if a.c0 == 0 && a.c1 + 1 >= s.used().1 && s.rows.len() > a.r1.to_u64() {
+        // Whole rows can move without a look into each cell.
+        let list: Vec<NewSource> = []
+        // Formulas refer to other cells from their new place.
+        let counting: Vec<(u64, Row)> = []
+        if !s.in_col.is_empty() { s.each_counting(a.r0.to_u64(), a.r1.to_u64() + 1) { r, row => counting.push((r - a.r0.to_u64(), row)) } }
+        if !counting.is_empty() {
+            let place: Vec<u32> = Vec.filled(order.len(), 0)
+            for i in 0..order.len() { place[order[i].to_u64()] = i.to_u32() }
+            for p in counting {
+                let by_rows = place[p.0].to_i64() - p.0.to_i64()
+                if by_rows == 0 { continue }
+                for x in s.line_of(p.1, 0, s.row_len(p.1)) {
+                    if x.f == 0 || x.f & FILLED != 0 { continue }
+                    let src = s.forms[x.f.to_u64() - 1].src
+                    let new = shift_formula(src, by_rows, 0)
+                    if new != src { list.push(NewSource { sheet: id, f: x.f, src: new }) }
+                }
+            }
+        }
+        let changes: Vec<Change> = []
+        if !list.is_empty() { changes.push(.Formulas { list }) }
+        changes.push(.Reorder { sheet: id, at: a.r0, order, rows: no_rows() })
+        b.step(label, id, a, changes)
+        return
+    }
+    let puts: Vec<Put> = []
+    for i in 0..order.len() {
+        if order[i].to_u64() == i { continue }
+        for c in a.c0..a.c1 + 1 { puts.push(s.copy_of(a.r0 + order[i], c, a.r0 + i.to_u32(), c)) }
+    }
+    b.step(label, id, a, [.Cells { sheet: id, puts }])
+}
+
+/// The area to sort or filter around a cell: up to the next empty row and column on each side.
+pub fn Sheet.block_at(s: Sheet, r: u32, c: u32) -> Area needs { std.tasks.Tasks } {
+    let a = Area.cell(r, c)
+    let n = s.rows.len()
+    loop {
+        let old = a
+        let left = before(a.c0)
+        if a.r0 > 0 { a.r0 = if s.next_row(a.r0.to_u64() - 1, 0, true, left, a.c1 + 1, .Nothing) is .Some(e) { e.to_u32() + 1 } else { 0 } }
+        if a.r1.to_u64() + 1 < n { a.r1 = (s.next_row(a.r1.to_u64() + 1, n, false, left, a.c1 + 1, .Nothing) ?? n).to_u32() - 1 }
+        let (from, to) = (before(a.r0).to_u64(), std.num.min(a.r1.to_u64() + 2, n))
+        while a.c0 > 0 && s.next_row(from, to, false, a.c0 - 1, a.c0 - 1, .Some) is .Some(_) { a.c0 -= 1 }
+        while s.next_row(from, to, false, a.c1 + 1, a.c1 + 1, .Some) is .Some(_) { a.c1 += 1 }
+        if a == old { return a }
+    }
+}
+
+priv fn before(x: u32) -> u32 { if x > 0 { x - 1 } else { 0 } }
+
+/// Whether the first row of an area is a title for the ones below: texts above something else, or in bold.
+/// The area without its last row if that has the totals of the rows above, which stay below them.
+pub fn Sheet.without_totals(s: Sheet, a: Area) -> Area {
+    if a.rows() < 3 || !s.adds_up(a.r1, a) || s.adds_up(a.r1 - 1, a) { return a }
+    Area { r1: a.r1 - 1, ..a }
+}
+
+/// Whether a formula in this row reads a column of cells that ends above it, inside the area.
+priv fn Sheet.adds_up(s: Sheet, r: u32, a: Area) -> bool {
+    for c in a.c0..std.num.min(a.c1, a.c0 + 200) + 1 {
+        let .Some(x) = s.cell(r, c) else { continue }
+        if x.f == 0 || x.f & FILLED != 0 { continue }
+        for d in s.forms[x.f.to_u64() - 1].p.deps {
+            if d.sheet == s.id && d.area.has(r - 1, c) && d.area.r1 < r && d.area.rows() > 1 && d.area.cols() == 1 && d.area.r0 <= a.r0 + 1 { return true }
+        }
+    }
+    false
+}
+
+pub fn Book.has_header(b: Book, si: u64, a: Area) -> bool {
+    if a.r1 == a.r0 { return false }
+    let s = b.sheets[si]
+    let differs = false
+    let bold = true
+    let named: u32 = 0
+    for c in a.c0..std.num.min(a.c1, a.c0 + 200) + 1 {
+        // A column at the side may have no name.
+        let .Some(x) = s.cell(a.r0, c) else { continue }
+        if x.v is .Empty { continue }
+        if !(x.v is .Text(_)) { return false }
+        named += 1
+        if !b.style_of(x.s).bold { bold = false }
+        for r in a.r0 + 1..std.num.min(a.r1, a.r0 + 20) + 1 {
+            let y = s.value(r, c)
+            if !(y is .Text(_)) && !(y is .Empty) { differs = true }
+        }
+    }
+    if named * 2 < std.num.min(a.cols(), 200) { return false }
+    if s.freeze_rows == a.r0 + 1 { return true }
+    differs || bold || (s.filter is .Some(f) && f.r0 == a.r0)
+}
+
+/// Turns the filter on over an area, or off with all rows shown again.
+pub fn Book.set_filter(mut b: Book, si: u64, a: Option<Area>) needs { std.tasks.Tasks } {
+    let s = b.sheets[si]
+    let id = s.id
+    let changes: Vec<Change> = [.Marks { sheet: id, merges: s.merges.clone(), filter: a, freeze_rows: s.freeze_rows, freeze_cols: s.freeze_cols }]
+    if a is .None && s.filter is .Some(f) {
+        let list: Vec<Height> = []
+        for r in f.r0..std.num.min(f.r1.to_u64() + 1, s.rows.len()).to_u32() { if s.hides(r.to_u64()) { list.push(Height { hidden: false, ..s.height_of(r) }) } }
+        if !list.is_empty() { changes.push(.Heights { sheet: id, list }) }
+    }
+    b.step("Filter", id, a ?? Area.cell(0, 0), changes)
+}
+
+/// Shows only the rows under the filter for which `keep` is true.
+pub fn Book.show_rows(mut b: Book, si: u64, keep: (u32) -> bool) needs { std.tasks.Tasks } {
+    let .Some(f) = b.sheets[si].filter else { return }
+    let id = b.sheets[si].id
+    let list: Vec<Height> = []
+    for r in f.r0 + 1..std.num.min(f.r1.to_u64() + 1, b.sheets[si].rows.len()).to_u32() {
+        let h = b.sheets[si].height_of(r)
+        let hide = !keep(r)
+        if h.hidden != hide { list.push(Height { hidden: hide, ..h }) }
+    }
+    if !list.is_empty() { b.step("Filter", id, f, [.Heights { sheet: id, list }]) }
+}
+
+// Copies
+
+/// The cell as it reads in another place.
+priv fn Sheet.copy_of(s: Sheet, r: u32, c: u32, to_r: u32, to_c: u32) -> Put {
+    let .Some(x) = s.cell(r, c) else { return Put { r: to_r, c: to_c, s: s.style(r, c) } }
+    if x.f & FILLED != 0 { return Put { r: to_r, c: to_c, s: x.s } }
+    let put = Put { r: to_r, c: to_c, v: x.v.clone(), s: x.s }
+    if x.f != 0 {
+        put.src = .Some(shift_formula(s.forms[x.f.to_u64() - 1].src, to_r.to_i64() - r.to_i64(), to_c.to_i64() - c.to_i64()))
+        put.multi = s.forms[x.f.to_u64() - 1].multi
+        put.v = .Empty
+    }
+    put
+}
+
+/// Cells that were copied. `sheet` and `area` say where from.
+pub struct Clip { pub sheet: u32, pub area: Area, pub puts: Vec<Put>, pub styles: Vec<Style>, pub codes: Vec<str>, pub merges: Vec<Area>, pub values: Vec<Value>, pub text: str, pub cut: bool = false, pub home: str = "" }
+
+/// Copies cells: as text for other apps, and with formulas and looks for this one.
+pub fn Book.clip(b: Book, si: u64, area: Area) -> Clip {
+    let s = b.sheets[si]
+    let a = area
+    // Of whole rows and columns only the part that is in use.
+    let (rows, cols) = s.used()
+    if a.r1 == MAX_ROWS - 1 { a.r1 = std.num.max(std.num.max(rows, 1) - 1, a.r0) }
+    if a.c1 == MAX_COLS - 1 { a.c1 = std.num.max(std.num.max(cols, 1) - 1, a.c0) }
+    let puts: Vec<Put> = []
+    let text = ""
+    let styles: Vec<Style> = []
+    let codes: Vec<str> = []
+    let values: Vec<Value> = []
+    let filtered = s.filter is .Some(_)
+    let row: u32 = 0
+    for r in a.r0..a.r1 + 1 {
+        if filtered && s.hides(r.to_u64()) && s.filtered(r) { continue }
+        if row > 0 { text.push("\n") }
+        for c in a.c0..a.c1 + 1 {
+            if c > a.c0 { text.push("\t") }
+            let put = s.copy_of(r, c, r, c)
+            // Part of a result that spills: its value.
+            if s.cell(r, c) is .Some(x) {
+                if x.f & FILLED != 0 && !(s.formula_home(x.f) is .Some(h) && a.has(h.0, h.1)) { put.v = x.v.clone() }
+                let t = b.shown(x.v, x.s).text
+                push_field(mut text, t, '\t')
+            }
+            values.push(s.value(r, c))
+            put.r = row
+            put.c = c - a.c0
+            let st = b.style_of(put.s)
+            let k: u64 = 0
+            while k < styles.len() && styles[k] != st { k += 1 }
+            if k == styles.len() {
+                styles.push(st)
+                codes.push(b.formats[st.format.to_u64()].code.clone())
+            }
+            put.s = k.to_u32()
+            puts.push(put)
+        }
+        row += 1
+    }
+    let merges: Vec<Area> = []
+    for m in s.merges { if a.has(m.r0, m.c0) && a.has(m.r1, m.c1) { merges.push(m) } }
+    let kept = a
+    if row > 0 { kept.r1 = a.r0 + row - 1 }
+    Clip { sheet: s.id, area: kept, puts, styles, codes, merges, values, text, home: s.name.clone() }
+}
+
+pub fn Sheet.formula_home(s: Sheet, f: u32) -> Option<(u32, u32)> {
+    if f == 0 { return .None }
+    let i = (f & ~FILLED).to_u64() - 1
+    .Some((s.forms[i].row, s.forms[i].col))
+}
+
+/// A field of a CSV or TSV line, in quotes if it needs them.
+pub fn push_field(mut out: str, t: str, by: u8) {
+    let hard = false
+    for i in 0..t.len() { if t.byte(i) == '"' || t.byte(i) == '\n' || t.byte(i) == '\r' || t.byte(i) == by { hard = true } }
+    if !hard {
+        out.push(t)
+        return
+    }
+    out.push("\"")
+    out.push(t.replace("\"", "\"\""))
+    out.push("\"")
+}
+
+@derive(Copy, Eq)
+pub enum Paste { All, Values, Looks }
+
+/// Pastes copied cells. A larger area is filled with copies. The answer is the area they take.
+pub fn Book.paste(mut b: Book, si: u64, to: Area, clip: Clip, how: Paste) -> Option<Area> needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    let rows = clip.area.rows()
+    let cols = clip.area.cols()
+    let down = if to.rows() % rows == 0 && !clip.cut { to.rows() / rows } else { 1 }
+    let across = if to.cols() % cols == 0 && !clip.cut { to.cols() / cols } else { 1 }
+    if to.r1 == MAX_ROWS - 1 && to.r0 == 0 { down = 1 }
+    if to.c1 == MAX_COLS - 1 && to.c0 == 0 { across = 1 }
+    let area = Area { r0: to.r0, c0: to.c0, r1: to.r0 + rows * down - 1, c1: to.c0 + cols * across - 1 }
+    if area.r1 >= b.sheets[si].limit() || area.c1 >= MAX_COLS { return .None }
+    let styles: Vec<u32> = []
+    for i in 0..clip.styles.len() { styles.push(b.intern(Style { format: b.format_id(clip.codes[i]), ..clip.styles[i] })) }
+    let changes: Vec<Change> = []
+    let same_sheet = clip.sheet == id
+    let moves = clip.cut && how is .All
+    let dr = to.r0.to_i64() - clip.area.r0.to_i64()
+    let dc = to.c0.to_i64() - clip.area.c0.to_i64()
+    let name = b.sheets[si].name.clone()
+    if moves {
+        // The cells go away from their old place first, and what reads them follows.
+        if b.index(clip.sheet) is .Some(from) {
+            b.rewrite(mut changes) { src, home => move_formula(src, home, clip.home, clip.area, name, dr, dc) }
+            let gone: Vec<Put> = []
+            for r in clip.area.r0..clip.area.r1 + 1 { for c in clip.area.c0..clip.area.c1 + 1 { if b.sheets[from].cell(r, c) is .Some(_) { gone.push(Put { r, c }) } } }
+            changes.push(.Cells { sheet: clip.sheet, puts: gone })
+        } else { moves = false }
+    }
+    let puts: Vec<Put> = []
+    for i in 0..down {
+        for j in 0..across {
+            for p in clip.puts {
+                let r = to.r0 + i * rows + p.r
+                let c = to.c0 + j * cols + p.c
+                let new = Put { r, c, v: p.v.clone(), s: styles[p.s.to_u64()], multi: p.multi }
+                if p.src is .Some(src) {
+                    if moves {
+                        new.src = .Some(move_formula(on_sheet(src, clip.home, name), name, clip.home, clip.area, name, dr, dc))
+                    } else {
+                        let by_r = r.to_i64() - (clip.area.r0 + p.r).to_i64()
+                        let by_c = c.to_i64() - (clip.area.c0 + p.c).to_i64()
+                        new.src = .Some(shift_formula(src, by_r, by_c))
+                    }
+                }
+                match how {
+                    .All => {}
+                    .Values => {
+                        new.s = b.sheets[si].style(r, c)
+                        if new.src is .Some(_) {
+                            new.src = .None
+                            new.v = clip.value_at(p.r, p.c, b)
+                        }
+                        // A date without the look of one is only a number.
+                        let mine = b.style_of(new.s)
+                        if mine.format == 0 { new.s = b.intern(Style { format: b.style_of(styles[p.s.to_u64()]).format, ..mine }) }
+                    }
+                    .Looks => {
+                        let old = b.sheets[si].copy_of(r, c, r, c)
+                        old.s = new.s
+                        new = old
+                    }
+                }
+                puts.push(new)
+            }
+        }
+    }
+    changes.push(.Cells { sheet: id, puts })
+    if !clip.merges.is_empty() && how is .All {
+        let s = b.sheets[si]
+        let merges: Vec<Area> = []
+        for m in s.merges { if !m.meets(area) && !(moves && same_sheet && m.meets(clip.area)) { merges.push(m) } }
+        for m in clip.merges {
+            for i in 0..down { for j in 0..across { merges.push(Area { r0: m.r0 - clip.area.r0 + to.r0 + i * rows, r1: m.r1 - clip.area.r0 + to.r0 + i * rows, c0: m.c0 - clip.area.c0 + to.c0 + j * cols, c1: m.c1 - clip.area.c0 + to.c0 + j * cols }) } }
+        }
+        changes.push(.Marks { sheet: id, merges, filter: s.filter, freeze_rows: s.freeze_rows, freeze_cols: s.freeze_cols })
+    }
+    b.step("Paste", id, area, changes)
+    .Some(area)
+}
+
+/// The value that a copied formula showed.
+priv fn Clip.value_at(k: Clip, r: u32, c: u32, b: Book) -> Value {
+    let i = r.to_u64() * k.area.cols().to_u64() + c.to_u64()
+    if i < k.values.len() { k.values[i].clone() } else { .Empty }
+}
+
+/// A formula from another sheet, with the sheet's name before each reference that had none.
+priv fn on_sheet(src: str, home: str, target: str) -> str {
+    if std.text.eq_ignore_ascii_case(home, target) { return src.clone() }
+    let out = ""
+    let done: u64 = 0
+    for t in tokens(src) {
+        if !(t.kind is .Ref) || t.cells != t.from { continue }
+        out.push(src[done..t.from])
+        out.push(quote_sheet(home))
+        out.push("!")
+        done = t.from
+    }
+    out.push(src[done..])
+    out
+}
+
+/// Pastes text from another app: lines of fields with tabs between.
+pub fn Book.paste_text(mut b: Book, si: u64, to: Area, text: str) -> Option<Area> needs { std.tasks.Tasks } {
+    let lines = split_fields(text, '\t')
+    if lines.is_empty() { return .None }
+    let cols: u64 = 1
+    for l in lines { cols = std.num.max(cols, l.len()) }
+    let items: Vec<Entry> = []
+    let one_text = lines.len() == 1 && cols == 1
+    let scope = b.scope()
+    let down = if one_text { std.num.min(to.rows(), 100_000).to_u64() } else { 1 }
+    let across = if one_text { std.num.min(to.cols(), 1_000).to_u64() } else { 1 }
+    for i in 0..lines.len() {
+        for j in 0..lines[i].len() {
+            for y in 0..down {
+                for x in 0..across {
+                    let r = to.r0.to_u64() + i + y
+                    let c = to.c0.to_u64() + j + x
+                    if r >= b.sheets[si].limit().to_u64() || c >= MAX_COLS.to_u64() { return .None }
+                    let t = lines[i][j].clone()
+                    // Text that only looks like a formula stays text.
+                    if is_formula(t) && parse_formula(cut(t, 1, t.len()), b.sheets[si].id, scope).wrong is .Some(_) { t = "'${t}" }
+                    items.push(Entry { r: r.to_u32(), c: c.to_u32(), text: t })
+                }
+            }
+        }
+    }
+    let _ = b.enter(si, items, "Paste")
+    .Some(Area { r0: to.r0, c0: to.c0, r1: to.r0 + (lines.len() * down).to_u32() - 1, c1: to.c0 + (cols * across).to_u32() - 1 })
+}
+
+/// Splits text into lines and fields. Quotes hold line ends and separators.
+pub fn split_fields(text: str, by: u8) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let line: Vec<str> = []
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let field = ""
+        if text.byte(at) == '"' {
+            let i = at + 1
+            let from = i
+            let ended = false
+            while i < n {
+                if text.byte(i) == '"' {
+                    field.push(cut(text, from, i))
+                    if i + 1 < n && text.byte(i + 1) == '"' {
+                        field.push("\"")
+                        i += 2
+                        from = i
+                        continue
+                    }
+                    ended = true
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if !ended { field.push(cut(text, from, n)) }
+            // What stands after the last quote belongs to the field too.
+            from = i
+            while i < n && text.byte(i) != by && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            field.push(cut(text, from, i))
+            at = i
+        } else {
+            let i = at
+            while i < n && text.byte(i) != by && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+            field = cut(text, at, i)
+            at = i
+        }
+        line.push(field)
+        if at >= n { break }
+        if text.byte(at) == by {
+            at += 1
+            if at == n { line.push("") }
+            continue
+        }
+        if text.byte(at) == '\r' && at + 1 < n && text.byte(at + 1) == '\n' { at += 1 }
+        at += 1
+        out.push(line)
+        line = []
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+// Filling
+
+/// Fills `to`, which holds `from`, with what `from` begins: formulas move along, series go on.
+pub fn Book.fill(mut b: Book, si: u64, from: Area, to: Area) needs { std.tasks.Tasks } {
+    let id = b.sheets[si].id
+    let puts: Vec<Put> = []
+    let down = to.r0 != from.r0 || to.r1 != from.r1
+    let lanes = if down { from.cols() } else { from.rows() }
+    let n = (if down { from.rows() } else { from.cols() }).to_i64()
+    for lane in 0..lanes {
+        let cells: Vec<Put> = []
+        for i in 0..n.to_u32() {
+            let r = if down { from.r0 + i } else { from.r0 + lane }
+            let c = if down { from.c0 + lane } else { from.c0 + i }
+            cells.push(b.sheets[si].copy_of(r, c, r, c))
+        }
+        let start = if down { from.r0 } else { from.c0 }.to_i64()
+        let lo = if down { to.r0 } else { to.c0 }.to_i64()
+        let hi = if down { to.r1 } else { to.c1 }.to_i64()
+        let series = b.series(cells)
+        for k in lo..hi + 1 {
+            if k >= start && k < start + n { continue }
+            let i = k - start
+            let src = floor_div(i, n)
+            let p = cells[(i - src * n).to_u64()].clone()
+            let r = if down { k.to_u32() } else { p.r }
+            let c = if down { p.c } else { k.to_u32() }
+            if p.src is .Some(f) { p.src = .Some(shift_formula(f, r.to_i64() - p.r.to_i64(), c.to_i64() - p.c.to_i64())) } else { p.v = series.at(p.v, i, src) }
+            p.r = r
+            p.c = c
+            puts.push(p)
+        }
+    }
+    if puts.is_empty() { return }
+    b.step("Fill", id, to, [.Cells { sheet: id, puts }])
+}
+
+/// How a row of cells goes on.
+priv enum Series {
+    Same
+    Line { first: f64, by: f64 }
+    /// Dates a number of months apart.
+    Months { first: f64, by: i64 }
+    /// Text with a number at its end, the first one of the cells.
+    Counted { by: i64, cells: i64 }
+    /// Names of days or months.
+    Named { list: Vec<str>, first: i64, by: i64 }
+}
+
+priv fn number_at_end(s: str) -> Option<(str, i64, u64)> {
+    let i = s.len()
+    while i > 0 && std.text.is_ascii_digit(s.byte(i - 1)) { i -= 1 }
+    if i == s.len() || s.len() - i > 15 { return .None }
+    let digits = cut(s, i, s.len())
+    .Some((cut(s, 0, i), std.num.parse_i64(digits) ?? return .None, if digits.byte(0) == '0' { digits.len() } else { 0 }))
+}
+
+priv const LONG_DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+priv const LONG_MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+priv fn name_lists() -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let days: Vec<str> = []
+    let short_days: Vec<str> = []
+    for d in LONG_DAYS { days.push(d.clone()); short_days.push(cut(d, 0, 3)) }
+    let months: Vec<str> = []
+    let short_months: Vec<str> = []
+    for m in LONG_MONTHS { months.push(m.clone()); short_months.push(cut(m, 0, 3)) }
+    out.push(days)
+    out.push(short_days)
+    out.push(months)
+    out.push(short_months)
+    out
+}
+
+priv fn index_in(list: Vec<str>, s: str) -> Option<i64> {
+    for i in 0..list.len() { if std.text.eq_ignore_ascii_case(list[i], s) { return .Some(i.to_i64()) } }
+    .None
+}
+
+priv fn Book.series(b: Book, cells: Vec<Put>) -> Series {
+    for p in cells { if p.src is .Some(_) { return .Same } }
+    if cells[0].v is .Num(first) {
+        let ns: Vec<f64> = []
+        for p in cells { if p.v is .Num(x) { ns.push(x) } else { return .Same } }
+        let date = b.formats[b.style_of(cells[0].s).format.to_u64()].is_date()
+        // One number alone is a copy, one date goes on by days.
+        if ns.len() == 1 { return if date && first >= 1.0 { .Line { first, by: 1.0 } } else { .Same } }
+        if date {
+            let months: Option<i64> = .None
+            let ok = true
+            for i in 1..ns.len() {
+                let .Some(x) = moment(ns[i - 1], 0) else { return .Same }
+                let .Some(y) = moment(ns[i], 0) else { return .Same }
+                let d = (y.date.y - x.date.y) * 12 + y.date.m - x.date.m
+                if y.date.d != x.date.d || d == 0 || (months is .Some(m) && m != d) { ok = false }
+                months = .Some(d)
+            }
+            if ok && months is .Some(m) { return .Months { first, by: m } }
+        }
+        let by = (ns[ns.len() - 1] - first) / (ns.len() - 1).to_f64()
+        for i in 0..ns.len() { if std.f64.abs(first + by * i.to_f64() - ns[i]) > std.f64.abs(by) * 1e-6 + 1e-12 { return if cells.len() > 2 { .Line { first, by } } else { .Same } } }
+        return .Line { first, by }
+    }
+    if cells[0].v is .Text(s) {
+        for list in name_lists() {
+            let .Some(i) = index_in(list, s) else { continue }
+            let by: i64 = 1
+            for k in 1..cells.len() {
+                let .Text(t) = cells[k].v else { return .Same }
+                let .Some(j) = index_in(list, t) else { return .Same }
+                if k == 1 { by = j - i } else if (i + by * k.to_i64() - j) % list.len().to_i64() != 0 { return .Same }
+            }
+            return .Named { list: list.clone(), first: i, by }
+        }
+        let .Some(x) = number_at_end(s) else { return .Same }
+        if cells.len() == 1 { return .Counted { by: 1, cells: 1 } }
+        let by: i64 = 0
+        for k in 1..cells.len() {
+            let .Text(t) = cells[k].v else { return .Same }
+            let .Some(y) = number_at_end(t) else { return .Same }
+            if y.0 != x.0 { return .Same }
+            if k == 1 { by = y.1 - x.1 } else if y.1 - x.1 != by * k.to_i64() { return .Same }
+        }
+        return .Counted { by, cells: cells.len().to_i64() }
+    }
+    .Same
+}
+
+/// The value `i` places from the first cell. `was` is the cell it would copy, `round` copies away.
+priv fn Series.at(s: Series, was: Value, i: i64, round: i64) -> Value {
+    match s {
+        .Same => was.clone()
+        .Line { first, by } => {
+            let v = first + by * i.to_f64()
+            // 0.1 + 0.2 is to read 0.3.
+            .Num(std.num.parse_f64(std.text.fmt_f64_sci(v, 14)) ?? v)
+        }
+        .Months { first, by } => {
+            let .Some(m) = moment(first, 0) else { return was.clone() }
+            let (y, k) = add_months(m, by * i)
+            .Num(serial_of(y, k, std.num.min(m.date.d, month_days(y, k))) + first - std.f64.floor(first))
+        }
+        .Counted { by, cells } => {
+            let .Text(t) = was else { return was.clone() }
+            let .Some(x) = number_at_end(t) else { return was.clone() }
+            let n = x.1 + by * round * cells
+            .Text("${x.0}${if x.2 > 0 && n >= 0 { pad(n, x.2) } else { "${if n < 0 { 0 - n } else { n }}" }}")
+        }
+        .Named { list, first, by } => {
+            let n = list.len().to_i64()
+            let k = (first + by * i) % n
+            .Text(list[(if k < 0 { k + n } else { k }).to_u64()].clone())
+        }
+    }
+}
+
+// Sheets
+
+pub fn Book.sheet_name_error(b: Book, name: str, own: Option<u64>) -> Option<str> {
+    let n = name.trim()
+    if n.is_empty() { return .Some("A sheet needs a name.") }
+    if chars(n).len() > 31 { return .Some("A sheet's name can have 31 characters at most.") }
+    for bad_ in ["[", "]", ":", "*", "?", "/", "\\"] { if n.contains(bad_) { return .Some("A sheet's name cannot contain ${bad_}") } }
+    if n.starts_with("'") || n.ends_with("'") { return .Some("A sheet's name cannot start or end with an apostrophe.") }
+    if b.named(n) is .Some(i) && own != .Some(i) { return .Some("There is a sheet named ${n} already.") }
+    .None
+}
+
+pub fn Book.free_name(b: Book, base: str) -> str {
+    let n: u64 = 1
+    loop {
+        let name = if base == "Sheet" { "Sheet${n}" } else { "${base} ${n + 1}" }
+        if b.named(name) is .None { return name }
+        n += 1
+    }
+}
+
+pub fn Book.add_sheet(mut b: Book, name: str, at: u64) -> u32 needs { std.tasks.Tasks } {
+    let s = b.fresh_sheet(name)
+    let id = s.id
+    b.step("Add Sheet", id, Area.cell(0, 0), [.AddSheet { at, sheet: s }])
+    b.active = at
+    id
+}
+
+pub fn Book.copy_sheet(mut b: Book, si: u64) -> u32 needs { std.tasks.Tasks } {
+    let s = b.sheets[si].clone()
+    s.id = b.next_id
+    b.next_id += 1
+    s.name = b.free_name(s.name)
+    s.part = ""
+    s.first_name = ""
+    s.splices.clear()
+    s.cells_changed = true
+    s.look_changed = true
+    let id = s.id
+    // Its formulas read its own cells.
+    let scope = b.scope()
+    scope.sheets.push((s.name.clone(), id))
+    for f in mut s.forms { if f.live { f.p = parse_formula(f.src, id, scope) } }
+    b.step("Duplicate Sheet", id, Area.cell(0, 0), [.AddSheet { at: si + 1, sheet: s }])
+    b.active = si + 1
+    id
+}
+
+pub fn Book.delete_sheet(mut b: Book, si: u64) needs { std.tasks.Tasks } {
+    let name = b.sheets[si].name.clone()
+    let id = b.sheets[si].id
+    let changes: Vec<Change> = []
+    b.rewrite(mut changes) { src, home => if home == name { src.clone() } else { rename_in_formula(src, name, .None) } }
+    changes.push(.CutSheet { at: si })
+    b.step("Delete Sheet", id, Area.cell(0, 0), changes)
+}
+
+pub fn Book.rename_sheet(mut b: Book, si: u64, new: str) needs { std.tasks.Tasks } {
+    let .Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden, filter } = b.look(si) else { return }
+    if name == new { return }
+    let changes: Vec<Change> = [.Look { sheet, cols, merges, freeze_rows, freeze_cols, name: new.clone(), hidden, filter }]
+    b.rewrite(mut changes) { src, _ => rename_in_formula(src, name, .Some(new.clone())) }
+    b.step("Rename Sheet", sheet, Area.cell(0, 0), changes)
+}
+
+pub fn Book.hide_sheet(mut b: Book, si: u64, hide: bool) needs { std.tasks.Tasks } {
+    let .Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden, filter } = b.look(si) else { return }
+    b.step(if hide { "Hide Sheet" } else { "Show Sheet" }, sheet, Area.cell(0, 0), [.Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden: hide, filter }])
+}
+
+pub fn Book.move_sheet(mut b: Book, from: u64, to: u64) needs { std.tasks.Tasks } {
+    if from == to { return }
+    let id = b.sheets[from].id
+    b.step("Move Sheet", id, Area.cell(0, 0), [.MoveSheet { from, to }])
+    b.active = to
+}
+
+// Finding
+
+/// Replaces a text in cells and formulas. Case does not count. The answer is how many cells changed.
+pub fn Book.replace_text(mut b: Book, si: u64, what: str, by: str, only: Option<(u32, u32)>) -> u64 needs { std.tasks.Tasks } {
+    let places: Vec<(u32, u32)> = []
+    if only is .Some(p) { places.push(p) } else { places = b.find_text(si, what, 1_000_000) }
+    let items: Vec<Entry> = []
+    for p in places {
+        let old = b.input_at(si, p.0, p.1)
+        let new = replace_folded(old, what, by)
+        if new == old || b.check_input(si, new) is .Some(_) { continue }
+        items.push(Entry { r: p.0, c: p.1, text: new })
+    }
+    let n = items.len()
+    if n > 0 { let _ = b.enter(si, items, "Replace") }
+    n
+}
+
+priv fn replace_folded(s: str, what: str, by: str) -> str {
+    let low = std.text.lower(s)
+    let want = std.text.lower(what)
+    // Lower case may take more bytes than upper case, and then places do not match.
+    if low.len() != s.len() { return s.replace(what, by) }
+    let out = ""
+    let at: u64 = 0
+    while (try low.find_from(want, at)).ok() is .Some(i) {
+        out.push(cut(s, at, i))
+        out.push(by)
+        at = i + want.len()
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+// Sums
+
+/// The formula that Σ puts in a cell: a sum of the numbers above it, or else of those to its left.
+pub fn Sheet.sum_for(s: Sheet, r: u32, c: u32) -> str needs { std.tasks.Tasks } {
+    let r0 = r
+    if r > 0 { r0 = if s.next_row(r.to_u64() - 1, 0, true, c, c, .NoNumber) is .Some(e) { e.to_u32() + 1 } else { 0 } }
+    if r0 < r { return "=SUM(${Area { r0, c0: c, r1: r - 1, c1: c }.name()})" }
+    let c0 = c
+    while c0 > 0 && s.value(r, c0 - 1) is .Num(_) { c0 -= 1 }
+    if c0 < c { return "=SUM(${Area { r0: r, c0, r1: r, c1: c - 1 }.name()})" }
+    "=SUM()"
+}

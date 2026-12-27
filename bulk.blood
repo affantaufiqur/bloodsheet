@@ -1,0 +1,500 @@
+/// Work on very many rows, which all processors share.
+namespace bloodsheet
+
+/// How many rows one processor takes at a time.
+priv const BATCH: u64 = 65_536
+
+priv fn batches(n: u64, size: u64) -> u64 { (n + size - 1) / size }
+
+// Order
+
+/// Values of a column as numbers: `codes[i]` is the place of the value of row `i` in `words`.
+struct Codes { codes: Vec<u32> = [], words: Vec<Value> = [], texts: Map<str, u32> = no_texts(), nums: Map<u64, u32> = no_nums(), whole: bool = true }
+
+priv fn no_texts() -> Map<str, u32> { Map.new() }
+priv fn no_nums() -> Map<u64, u32> { Map.new() }
+
+/// Columns with more different values than this sort in another way.
+pub const MOST_WORDS: u64 = 400_000
+
+priv fn Codes.code(mut x: Codes, v: Value) -> u32 {
+    let next = x.words.len().to_u32()
+    match v {
+        .Num(n) => {
+            let key = std.f64.to_bits(n + 0.0)
+            if x.nums.lookup(key) is .Some(k) { return k }
+            x.nums.put(key, next)
+        }
+        .Text(t) => {
+            if x.texts.lookup_str(t) is .Some(k) { return k }
+            x.texts.put(t.clone(), next)
+        }
+        // `new_codes` has all of these.
+        .Empty => return 0
+        .Bool(y) => return if y { 2 } else { 1 }
+        .Bad(e) => for k in 3..12u64 { if x.words[k] is .Bad(y) && y == e { return k.to_u32() } }
+    }
+    x.words.push(v.clone())
+    next
+}
+
+/// The first codes are for what is neither a number nor a text.
+priv fn new_codes() -> Codes {
+    let x = Codes {}
+    x.words.push(.Empty)
+    x.words.push(.Bool(false))
+    x.words.push(.Bool(true))
+    for e in [Fault.Null, Fault.Div, Fault.Value, Fault.Ref, Fault.Name, Fault.Num, Fault.Na, Fault.Circular, Fault.Spill] { x.words.push(.Bad(e)) }
+    x
+}
+
+priv fn read_codes(s: Sheet, from: u64, to: u64, col: u64, most: u64) -> Codes {
+    let x = new_codes()
+    x.codes = Vec.with_capacity(to - from)
+    s.each_row(from, to) { _, row =>
+        let k: u32 = 0
+        s.scan_row(row, col, col + 1, true) { _, v =>
+            k = x.code(v.v)
+            false
+        }
+        x.codes.push(k)
+        if x.words.len() > most { x.whole = false }
+        x.whole
+    }
+    while x.whole && x.codes.len() < to - from { x.codes.push(0) }
+    x
+}
+
+/// Sorts by a column with few different values: each gets a rank, and rows go to the place of theirs.
+priv fn by_rank(s: Sheet, a: Area, key: SortKey, order: Vec<u32>, most: u64) -> Option<Vec<u32>> needs { std.tasks.Tasks } {
+    let n = order.len()
+    let from = a.r0.to_u64()
+    let size = std.num.max(BATCH, n / (std.tasks.Tasks.width() * 4) + 1)
+    let parts = std.tasks.for_n_bounded(batches(n, size), std.tasks.Tasks.width()) { k => read_codes(s, from + k * size, from + std.num.min((k + 1) * size, n), key.col.to_u64(), most) }
+    let all = new_codes()
+    let codes: Vec<u32> = Vec.with_capacity(n)
+    for p in move parts {
+        if !p.whole || all.words.len() > most * 4 { return .None }
+        let to: Vec<u32> = Vec.with_capacity(p.words.len())
+        for w in p.words { to.push(all.code(w)) }
+        for c in p.codes { codes.push(to[c.to_u64()]) }
+    }
+    let m = all.words.len()
+    let sorted_ = order_of([all.words.clone()], [key.falling], m)
+    let ranks: Vec<u32> = Vec.filled(m, 0)
+    let rank: u32 = 0
+    for i in 0..m {
+        // Values that are the same to the eye, such as a and A, keep their order. An empty cell, code 0, is
+        // not the same as a 0.
+        if i > 0 && (sorted_[i] == 0 || !(all.words[sorted_[i].to_u64()].compare(all.words[sorted_[i - 1].to_u64()]) is .Equal)) { rank += 1 }
+        ranks[sorted_[i].to_u64()] = rank
+    }
+    let at: Vec<u64> = Vec.filled(m + 1, 0)
+    for i in 0..n {
+        codes[i] = ranks[codes[i].to_u64()]
+        at[codes[i].to_u64() + 1] += 1
+    }
+    for i in 1..m + 1 { at[i] += at[i - 1] }
+    let out: Vec<u32> = Vec.filled(n, 0)
+    for r in order {
+        let k = codes[r.to_u64()].to_u64()
+        out[at[k]] = r
+        at[k] += 1
+    }
+    .Some(out)
+}
+
+/// Sorts a column that has only numbers and empty cells by the bits of the numbers, 16 at a time.
+priv fn by_bits(s: Sheet, a: Area, key: SortKey, move order: Vec<u32>) -> Option<Vec<u32>> needs { std.tasks.Tasks } {
+    let n = order.len()
+    let from = a.r0.to_u64()
+    let parts = std.tasks.for_n_bounded(batches(n, BATCH), std.tasks.Tasks.width()) { k => read_bits(s, from + k * BATCH, from + std.num.min((k + 1) * BATCH, n), key) }
+    for p in parts { if p.is_empty() { return .None } }
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    let some: u64 = 0
+    let every: u64 = std.u64.MAX
+    for p in move parts {
+        for x in p {
+            some = some | x
+            every = every & x
+            keys.push(x)
+        }
+    }
+    let differ = some ^ every
+    let order = move order
+    for step in 0..4u64 {
+        let shift = step * 16
+        if (differ >> shift) & 0xffff == 0 { continue }
+        let at: Vec<u64> = Vec.filled(65_537, 0)
+        for x in keys { at[((x >> shift) & 0xffff) + 1] += 1 }
+        for i in 1..65_537 { at[i] += at[i - 1] }
+        let out: Vec<u32> = Vec.filled(n, 0)
+        for r in order {
+            let d = (keys[r.to_u64()] >> shift) & 0xffff
+            out[at[d]] = r
+            at[d] += 1
+        }
+        order = move out
+    }
+    .Some(order)
+}
+
+/// Numbers as bits that have the same order. Empty cells come last. Nothing if there is something else.
+priv fn read_bits(s: Sheet, from: u64, to: u64, key: SortKey) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(to - from)
+    let good = true
+    s.each_row(from, to) { _, row =>
+        let x: u64 = std.u64.MAX
+        s.scan_row(row, key.col.to_u64(), key.col.to_u64() + 1, false) { _, v =>
+            match v.v {
+                .Num(n) => {
+                    let bits = std.f64.to_bits(n + 0.0)
+                    x = if bits >> 63 != 0 { ~bits } else { bits | (1 << 63) }
+                    if key.falling { x = ~x }
+                }
+                .Empty => {}
+                _ => good = false
+            }
+            false
+        }
+        out.push(x)
+        good
+    }
+    if !good { return [] }
+    while out.len() < to - from { out.push(std.u64.MAX) }
+    out
+}
+
+/// The order in which the rows of an area are sorted, by the first key, then the second and so on.
+/// Columns with more than `most` different values are not sorted by them.
+pub fn Sheet.sorted_rows(s: Sheet, a: Area, by: Vec<SortKey>, most: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n = a.rows().to_u64()
+    if n > 20_000 {
+        let order: Vec<u32> = Vec.with_capacity(n)
+        for i in 0..n { order.push(i.to_u32()) }
+        let good = true
+        // Each of these keeps the order of rows that are equal.
+        for i in 0..by.len() {
+            if !good { continue }
+            let key = by[by.len() - 1 - i]
+            match by_rank(s, a, key, order, most) {
+                .Some(x) => order = x
+                .None => match by_bits(s, a, key, move order) {
+                    .Some(x) => order = x
+                    .None => {
+                        good = false
+                        order = []
+                    }
+                }
+            }
+        }
+        if good { return order }
+    }
+    let from = a.r0.to_u64()
+    let keys: Vec<Vec<Value>> = []
+    let falling: Vec<bool> = []
+    for k in by {
+        let col: Vec<Value> = Vec.with_capacity(n)
+        let parts = std.tasks.for_n_bounded(batches(n, BATCH), std.tasks.Tasks.width()) { i => s.column(from + i * BATCH, from + std.num.min((i + 1) * BATCH, n), k.col.to_u64()) }
+        for p in move parts { col.append_move(move p) }
+        keys.push(col)
+        falling.push(k.falling)
+    }
+    order_of(keys, falling, n)
+}
+
+/// The values of a column from one row up to another.
+priv fn Sheet.column(s: Sheet, from: u64, to: u64, col: u64) -> Vec<Value> {
+    let out: Vec<Value> = Vec.with_capacity(to - from)
+    s.each_row(from, to) { _, row =>
+        let v: Value = .Empty
+        s.scan_row(row, col, col + 1, true) { _, x =>
+            v = x.v.clone()
+            false
+        }
+        out.push(v)
+        true
+    }
+    while out.len() < to - from { out.push(.Empty) }
+    out
+}
+
+// Edges
+
+/// What to look for in the cells from column `c0` to `c1` of a row.
+pub enum Want { Some, Nothing, NoNumber }
+
+/// The first row from `from` on, down to before `to` or up to `to`, that has what is wanted.
+pub fn Sheet.next_row(s: Sheet, from: u64, to: u64, up: bool, c0: u32, c1: u32, want: Want) -> Option<u64> needs { std.tasks.Tasks } {
+    let left = if up { if from + 1 > to { from + 1 - to } else { 0 } } else if to > from { to - from } else { 0 }
+    let done: u64 = 0
+    let width = std.tasks.Tasks.width()
+    // The next edge is most often near, so the first looks are short.
+    let size: u64 = 32
+    while done < left {
+        let count = if size < 4096 { 1 } else { width * 2 }
+        let start = done
+        let step = size
+        let hits: Vec<Option<u64>> = []
+        let n = std.num.min(count, batches(left - start, step))
+        if n == 1 { hits.push(s.row_with(from, start, std.num.min(start + step, left), up, c0, c1, want)) } else {
+            hits = std.tasks.for_n_bounded(n, width) { k => s.row_with(from, start + k * step, std.num.min(start + (k + 1) * step, left), up, c0, c1, want) }
+        }
+        for h in hits { if h is .Some(r) { return .Some(r) } }
+        done += n * step
+        size = std.num.min(size * 4, BATCH)
+    }
+    .None
+}
+
+/// Looks at the rows that are from `a` up to `b` rows away.
+priv fn Sheet.row_with(s: Sheet, from: u64, a: u64, b: u64, up: bool, c0: u32, c1: u32, want: Want) -> Option<u64> {
+    let (lo, hi) = if up { (from + 1 - b, from + 1 - a) } else { (from + a, from + b) }
+    let out: Option<u64> = .None
+    s.each_row(lo, hi) { r, row =>
+        let some = false
+        let number = false
+        s.scan_row(row, c0.to_u64(), c1.to_u64() + 1, false) { _, x =>
+            if !x.v.is_empty() || x.f != 0 { some = true }
+            if x.v is .Num(_) { number = true }
+            !some
+        }
+        if match want { .Some => some, .Nothing => !some, .NoNumber => !number } { out = .Some(r) }
+        // Upwards, the last one is the nearest.
+        up || out is .None
+    }
+    // Rows after the last one are empty.
+    if !(want is .Some) && hi > s.rows.len() && (up || out is .None) {
+        let r = if up { hi - 1 } else { std.num.max(lo, s.rows.len()) }
+        return .Some(r)
+    }
+    out
+}
+
+// Find
+
+/// The cells that show a text or have it in their formula, in any case, `most` of them.
+pub fn Book.find_text(b: Book, si: u64, what: str, most: u64) -> Vec<(u32, u32)> needs { std.tasks.Tasks } {
+    let out: Vec<(u32, u32)> = []
+    if what.is_empty() { return out }
+    let low = std.text.lower(what)
+    let n = b.sheets[si].rows.len()
+    let width = std.tasks.Tasks.width()
+    let from: u64 = 0
+    // Some at a time, to stop soon if there are enough.
+    let size: u64 = 4096
+    while from < n && out.len() < most {
+        let start = from
+        let room = most - out.len()
+        let step = size
+        let hits = std.tasks.for_n_bounded(std.num.min(width * 2, batches(n - start, step)), width) { k => b.find_in(si, low, start + k * step, std.num.min(start + (k + 1) * step, n), room) }
+        for h in move hits { for p in h { if out.len() < most { out.push(p) } } }
+        from += step * width * 2
+        size = std.num.min(size * 4, BATCH * 4)
+    }
+    out
+}
+
+priv fn Book.find_in(b: Book, si: u64, low: str, from: u64, to: u64, most: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let s = b.sheets[si]
+    // The line of a CSV file shows whether a look at each of its fields is worth it.
+    let by_line = !low.contains("\"") && !low.contains("+") && s.dyes.is_empty()
+    s.each_row(from, to) { r, row =>
+        if by_line && row.plain_line() is .Some(p) && !std.text.lower(s.text[p.0..p.0 + p.1]).contains(low) { return true }
+        s.scan_row(row, 0, MAX_COLS.to_u64(), true) { c, x =>
+            if x.v is .Empty && x.f == 0 { return true }
+            let hit = match x.v { .Text(t) => std.text.lower(t).contains(low), _ => std.text.lower(b.shown(x.v, x.s).text).contains(low) }
+            if !hit && x.f == 0 && x.v is .Num(n) { hit = exact(n).contains(low) }
+            if !hit && x.f != 0 && x.f & FILLED == 0 { hit = std.text.lower(s.forms[x.f.to_u64() - 1].src).contains(low) }
+            if hit { out.push((r.to_u32(), c.to_u32())) }
+            out.len() < most
+        }
+        out.len() < most
+    }
+    out
+}
+
+// Sums
+
+pub struct Tally { pub cells: u64 = 0, pub numbers: u64 = 0, pub sum: f64 = 0.0, pub lost: f64 = 0.0, pub least: f64 = 0.0, pub most: f64 = 0.0, pub format: u32 = 0 }
+
+/// Adds a number, and notes what the sum loses by that.
+priv fn Tally.add(mut t: Tally, n: f64) {
+    let sum = t.sum + n
+    t.lost += if std.f64.abs(t.sum) >= std.f64.abs(n) { (t.sum - sum) + n } else { (n - sum) + t.sum }
+    t.sum = sum
+}
+
+pub fn Tally.count(mut t: Tally, n: f64) {
+    t.least = if t.numbers == 0 { n } else { std.f64.min(t.least, n) }
+    t.most = if t.numbers == 0 { n } else { std.f64.max(t.most, n) }
+    t.numbers += 1
+    t.add(n)
+}
+
+pub fn Tally.join(mut t: Tally, p: Tally) {
+    t.cells += p.cells
+    if p.numbers == 0 { return }
+    if t.numbers == 0 { t.format = p.format }
+    t.least = if t.numbers == 0 { p.least } else { std.f64.min(t.least, p.least) }
+    t.most = if t.numbers == 0 { p.most } else { std.f64.max(t.most, p.most) }
+    t.numbers += p.numbers
+    t.add(p.sum)
+    t.lost += p.lost
+}
+
+/// The sum with the small parts that plain addition loses.
+pub fn Tally.result(t: Tally) -> f64 {
+    let v = t.sum + t.lost
+    if std.f64.is_finite(v) { v } else { t.sum }
+}
+
+/// Sums up the numbers in a block of cells without a list of them.
+pub fn Sheet.sum_up(s: Sheet, area: Area) -> Result<Tally, Fault> needs { std.tasks.Tasks } {
+    let from = area.r0.to_u64()
+    let to = std.num.min(area.r1.to_u64() + 1, s.rows.len())
+    if to <= from { return .Ok(Tally {}) }
+    if to - from < 20_000 { return s.sum_rows(area, from, to) }
+    let parts = std.tasks.for_n_bounded(batches(to - from, BATCH), std.tasks.Tasks.width()) { k => s.sum_rows(area, from + k * BATCH, std.num.min(from + (k + 1) * BATCH, to)) }
+    let t = Tally {}
+    for p in parts { match p { .Ok(x) => t.join(x), .Err(e) => return .Err(e) } }
+    .Ok(t)
+}
+
+priv fn Sheet.sum_rows(s: Sheet, area: Area, from: u64, to: u64) -> Result<Tally, Fault> {
+    let t = Tally {}
+    let wrong: Option<Fault> = .None
+    s.each_row(from, to) { _, row =>
+        s.scan_row(row, area.c0.to_u64(), area.c1.to_u64() + 1, false) { _, x =>
+            match x.v { .Num(n) => t.count(n), .Bad(e) => wrong = .Some(e), _ => {} }
+            wrong is .None
+        }
+        wrong is .None
+    }
+    if wrong is .Some(e) { .Err(e) } else { .Ok(t) }
+}
+
+/// What the bar at the bottom says about the selected cells. Rows that are hidden do not count.
+pub fn Book.tally(b: Book, si: u64, areas: Vec<Area>) -> Tally needs { std.tasks.Tasks } {
+    let t = Tally {}
+    for a in areas {
+        let from = a.r0.to_u64()
+        let to = std.num.min(a.r1.to_u64() + 1, b.sheets[si].rows.len())
+        if to <= from { continue }
+        let parts = std.tasks.for_n_bounded(batches(to - from, BATCH), std.tasks.Tasks.width()) { k => b.tally_rows(si, a, from + k * BATCH, std.num.min(from + (k + 1) * BATCH, to)) }
+        for p in parts { t.join(p) }
+    }
+    t.sum = t.result()
+    t
+}
+
+priv fn Book.tally_rows(b: Book, si: u64, a: Area, from: u64, to: u64) -> Tally {
+    let t = Tally {}
+    let s = b.sheets[si]
+    s.each_row(from, to) { r, row =>
+        if s.hides(r) { return true }
+        s.scan_row(row, a.c0.to_u64(), a.c1.to_u64() + 1, false) { _, x =>
+            if x.v is .Empty { return true }
+            t.cells += 1
+            let .Num(n) = x.v else { return true }
+            if t.numbers == 0 { t.format = b.style_of(x.s).format }
+            t.count(n)
+            true
+        }
+        true
+    }
+    t
+}
+
+// Save
+
+pub fn Book.write_csv(b: Book, si: u64) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let all = std.bytes.Bytes.new()
+    b.write_csv_to(si) { part =>
+        all.push_bytes(part)
+        true
+    }
+    all
+}
+
+/// What `write_lines` has to know about the file.
+struct Shape { same: bool, grown: bool, width: u32, rows: u64 }
+
+/// Writes a sheet as CSV in parts of some megabytes at most, until `put` says false.
+pub fn Book.write_csv_to(b: Book, si: u64, put: ([u8]) -> bool) needs { std.tasks.Tasks } {
+    let o = b.csv ?? Csv {}
+    let s = b.sheets[si]
+    let (used_rows, used_cols) = s.used()
+    // Lines of the file keep their bytes, unless another separator is asked for.
+    let g = Shape { same: o.delimiter == s.delimiter, grown: used_cols > s.width && s.width > 0, width: std.num.max(used_cols, s.width), rows: used_rows.to_u64() }
+    let r = s.rows.len()
+    while r > g.rows {
+        r -= 1
+        if g.same && s.raw_row(s.row_at(r)) is .Some(_) { g.rows = r + 1 }
+    }
+    let going = true
+    if o.bom { going = put([0xef, 0xbb, 0xbf]) }
+    let width = std.tasks.Tasks.width()
+    let count = s.rows.parts.len()
+    // Lines that nobody touched go from the text into the file as one.
+    let untouched = g.same && !s.dyed && !g.grown
+    let k: u64 = 0
+    while going && k < count && s.rows.starts[k] < g.rows {
+        if untouched && s.rows.starts[k] + s.rows.parts[k].n < g.rows && s.run_of(k) is .Some(p) {
+            let run = p
+            k += 1
+            while k < count && s.rows.starts[k] + s.rows.parts[k].n < g.rows && run.1 - run.0 < 16_000_000 {
+                let .Some(q) = s.run_of(k) else { break }
+                if q.0 != run.1 { break }
+                run.1 = q.1
+                k += 1
+            }
+            going = put(s.text[run.0..run.1])
+            continue
+        }
+        let first = k
+        while k < count && k - first < width * 64 && s.rows.starts[k] < g.rows && !(untouched && !s.rows.parts[k].marks.is_empty() && k > first) { k += 1 }
+        let last = k
+        if last - first < 4 {
+            let part = b.write_lines(si, o, g, first, last)
+            going = put(part.view_of())
+            continue
+        }
+        let parts = std.tasks.for_n_bounded(batches(last - first, 32), width) { i => b.write_lines(si, o, g, first + i * 32, std.num.min(first + (i + 1) * 32, last)) }
+        for p in parts { if going && p.len() > 0 { going = put(p.view_of()) } }
+    }
+}
+
+/// The lines of some parts of the list of rows.
+priv fn Book.write_lines(b: Book, si: u64, o: Csv, g: Shape, first: u64, last: u64) -> std.bytes.Bytes {
+    let s = b.sheets[si]
+    let out = std.bytes.Bytes.new()
+    for k in first..last {
+        s.each_row(s.rows.starts[k], std.num.min(s.rows.starts[k] + s.rows.parts[k].n, g.rows)) { r, row =>
+            if g.same && !(s.dyed && row.plain_line() is .Some(_)) && s.raw_row(row) is .Some(p) {
+                out.push_str(s.text[p.0..p.0 + p.1])
+                // An empty line stays one.
+                if g.grown && p.1 > 0 { for _ in s.count_fields(p.0, p.1)..g.width { out.push_byte(o.delimiter) } }
+            } else {
+                let line = s.line_of(row, 0, g.width.to_u64())
+                for c in 0..g.width.to_u64() {
+                    if c > 0 { out.push_byte(o.delimiter) }
+                    let t = b.field(line[c].v, line[c].s)
+                    if o.quote_all {
+                        out.push_byte('"')
+                        out.push_str(t.replace("\"", "\"\""))
+                        out.push_byte('"')
+                    } else {
+                        let q = ""
+                        push_field(mut q, t, o.delimiter)
+                        out.push_str(q)
+                    }
+                }
+            }
+            if r + 1 < g.rows || o.end_line { out.push_str(if o.crlf { "\r\n" } else { "\n" }) }
+            true
+        }
+    }
+    out
+}

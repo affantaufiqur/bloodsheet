@@ -1,0 +1,797 @@
+/// The workbook in memory: sheets, cells, looks, and the steps that can be undone.
+namespace bloodsheet
+
+/// A cell. `f` is the place of its formula in `Sheet.forms`, from 1. With `FILLED`, the formula is
+/// in another cell and this one holds a part of its result.
+pub struct Cell { pub v: Value = .Empty, pub f: u32 = 0, pub s: u32 = 0 }
+
+pub const FILLED: u32 = 0x8000_0000
+
+/// A column. A width of 0 is the sheet's own.
+@derive(Copy)
+pub struct Col { pub w: f32 = 0.0, pub hidden: bool = false, pub level: u8 = 0, pub s: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum State { Clean, Dirty, Busy }
+
+pub struct Formula {
+    pub src: str
+    pub row: u32
+    pub col: u32
+    /// Its result.
+    pub v: Value = .Empty
+    pub p: Parsed
+    pub live: bool = true
+    pub state: State = .Dirty
+    /// The result is from before a change, because Bloodsheet cannot calculate this formula.
+    pub stale: bool = false
+    /// Its result may fill more cells than its own.
+    pub multi: bool = true
+    /// The cells that it fills, from its own on.
+    pub rows: u32 = 1
+    pub cols: u32 = 1
+    /// The cells it needs and that are taken.
+    pub wants: Option<Area> = .None
+}
+
+pub struct Sheet {
+    pub id: u32
+    pub name: str
+    pub hidden: bool = false
+    pub rows: Rows = no_rows()
+    pub looks: Vec<RowLook> = []
+    /// Where rows have their cells: see `store.blood`.
+    pub hot: Vec<Hot> = []
+    pub blocks: Vec<Vec<u8>> = []
+    pub kept: u64 = 0
+    /// The text of the CSV file, its separator and what its fields look like.
+    pub text: str = ""
+    pub delimiter: u8 = ','
+    pub seen: Seen = Seen {}
+    /// How many columns of that text have something in them.
+    pub text_cols: u32 = 0
+    /// Looks that whole columns of that text got, and whether some of them show another number.
+    pub dyes: Vec<Dye> = []
+    pub dyed: bool = false
+    /// Rows that just left the text, for a step to undo.
+    pub turned: Vec<Line> = []
+    /// How many cells may be in work at a time.
+    pub work_room: u64 = WORK_ROOM
+    /// The rows and columns in use. Until they are known, there may be fewer columns, but not more.
+    pub extent: (u32, u32) = no_extent()
+    pub extent_known: bool = true
+    pub cols: Vec<Col> = []
+    pub forms: Vec<Formula> = []
+    /// How many formulas each column has, to pass over columns without any.
+    pub in_col: Vec<u32> = []
+    /// Counts the changes in each column, and those that concern all of them.
+    pub col_revs: Vec<u64> = []
+    pub all_revs: u64 = 0
+    /// The rows that a filter works on, its header first.
+    pub filter: Option<Area> = .None
+    /// The filter's conditions in the file are no longer the ones that hide rows.
+    pub filter_changed: bool = false
+    pub merges: Vec<Area> = []
+    pub freeze_rows: u32 = 0
+    pub freeze_cols: u32 = 0
+    /// In points, like all sizes here.
+    pub col_w: f32 = 80.0
+    pub row_h: f32 = 21.0
+    /// The part of the XLSX file it came from: "" for none.
+    pub part: str = ""
+    /// The name it has in that file.
+    pub first_name: str = ""
+    pub cells_changed: bool = false
+    pub look_changed: bool = false
+    /// Rows and columns that came and went, for the parts of the file that are kept as they are.
+    pub splices: Vec<Splice> = []
+    /// How many fields the lines of the CSV file have.
+    pub width: u32 = 0
+    /// Counts the changes, so that others know when to look again.
+    pub rev: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub wrap: bool = false
+    /// 0 for the usual one: left for text, right for numbers. Then left, center, right.
+    pub align: u8 = 0
+    /// 0 bottom, 1 middle, 2 top.
+    pub valign: u8 = 0
+    /// Lines at the left, right, top and bottom: 1, 2, 4 and 8.
+    pub lines: u8 = 0
+    /// In half points, 0 for the usual size.
+    pub size: u32 = 0
+    /// `0xAARRGGBB`, 0 for the usual color.
+    pub color: u32 = 0
+    pub fill: u32 = 0
+    /// The number format, by its place in `Book.formats`.
+    pub format: u32 = 0
+    /// The look in the XLSX file that this one started from.
+    pub base: u32 = 0
+}
+
+/// How a CSV file is written.
+pub struct Csv {
+    pub delimiter: u8 = ','
+    pub bom: bool = false
+    pub crlf: bool = false
+    pub quote_all: bool = false
+    pub end_line: bool = true
+    /// The name of the file says that it has tabs.
+    pub tabs: bool = false
+}
+
+pub struct Book {
+    pub sheets: Vec<Sheet> = []
+    pub styles: Vec<Style> = []
+    pub formats: Vec<NumFmt> = []
+    pub names: Vec<Defined> = []
+    pub active: u64 = 0
+    pub next_id: u32 = 1
+    pub undo: Vec<Step> = []
+    pub redo: Vec<Step> = []
+    /// Counts the steps. The book has changes if it differs from `saved`.
+    pub rev: u64 = 0
+    pub saved: u64 = 0
+    pub top_rev: u64 = 0
+    pub csv: Option<Csv> = .None
+    pub file: Option<Package> = .None
+    /// The part of the file with the list of sheets.
+    pub main_part: str = ""
+    /// How many looks, from the first on, are those of the file.
+    pub file_styles: u32 = 1
+    /// The usual size of text in the file, in half points.
+    pub font_size: u32 = 22
+    /// The file had more rows than a sheet can hold.
+    pub cut_off: bool = false
+    /// The sheets and rows that an agent changed, for which the window finds a height.
+    pub touched: Vec<(u64, u32, u32)> = []
+    /// The time, as a date, for formulas such as `NOW()`.
+    pub now: f64 = 0.0
+    pub seed: u64 = 88_172_645_463_325_252
+    pub day_first: bool = false
+}
+
+// Changes
+
+/// A cell to write. `src` is its formula.
+pub struct Put { pub r: u32, pub c: u32, pub v: Value = .Empty, pub src: Option<str> = .None, pub s: u32 = 0, pub multi: bool = true }
+
+pub struct NewSource { pub sheet: u32, pub f: u32, pub src: str }
+
+/// A look for a cell.
+@derive(Copy)
+pub struct Tint { pub r: u32, pub c: u32, pub s: u32 }
+
+pub struct Height { pub row: u32, pub h: f32, pub hidden: bool, pub s: u32 }
+
+/// A change that `Book.apply` makes, and answers with the change that takes it back.
+pub enum Change {
+    Cells { sheet: u32, puts: Vec<Put> }
+    AddRows { sheet: u32, at: u32, rows: Rows }
+    CutRows { sheet: u32, at: u32, count: u32 }
+    /// `rows` is the sheet as it was with these columns. Without it, new cells look like those before them.
+    AddCols { sheet: u32, at: u32, cols: Vec<Col>, rows: Rows, width: u32 }
+    /// `rows` is the sheet as it was without these columns, if it is known.
+    CutCols { sheet: u32, at: u32, count: u32, rows: Rows, width: u32 }
+    /// The new row `at + i` is the old row `at + order[i]`.
+    /// `rows` is the sheet in that order, if it is known and small.
+    Reorder { sheet: u32, at: u32, order: Vec<u32>, rows: Rows }
+    Formulas { list: Vec<NewSource> }
+    Look { sheet: u32, cols: Vec<Col>, merges: Vec<Area>, freeze_rows: u32, freeze_cols: u32, name: str, hidden: bool, filter: Option<Area> }
+    /// Merged cells, the filter and frozen rows and columns.
+    Marks { sheet: u32, merges: Vec<Area>, filter: Option<Area>, freeze_rows: u32, freeze_cols: u32 }
+    Looks { sheet: u32, list: Vec<Tint> }
+    /// Looks of whole columns of the CSV file.
+    Dyes { sheet: u32, dyes: Vec<Dye> }
+    /// Rows that are again what the CSV file has.
+    Lines { sheet: u32, list: Vec<Line> }
+    Heights { sheet: u32, list: Vec<Height> }
+    AddSheet { at: u64, sheet: Sheet }
+    CutSheet { at: u64 }
+    MoveSheet { from: u64, to: u64 }
+    Names { names: Vec<Defined> }
+}
+
+/// Changes that belong together, and what to show after them.
+pub struct Step { pub changes: Vec<Change>, pub sheet: u32, pub area: Area, pub rev: u64, pub label: str }
+
+pub fn Book.new() -> Book {
+    let b = Book { styles: [Style {}], formats: [NumFmt.parse("")] }
+    b.sheets.push(b.fresh_sheet("Sheet1"))
+    b
+}
+
+pub fn Book.fresh_sheet(mut b: Book, name: str) -> Sheet {
+    let id = b.next_id
+    b.next_id += 1
+    Sheet { id, name: name.clone(), cells_changed: true, look_changed: true }
+}
+
+pub fn Book.index(b: Book, id: u32) -> Option<u64> {
+    for i in 0..b.sheets.len() { if b.sheets[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Book.named(b: Book, name: str) -> Option<u64> {
+    let low = std.text.lower(name)
+    for i in 0..b.sheets.len() { if std.text.lower(b.sheets[i].name) == low { return .Some(i) } }
+    .None
+}
+
+pub fn Book.changed(b: Book) -> bool { b.rev != b.saved }
+
+pub fn Book.scope(b: Book) -> Scope {
+    let sheets: Vec<(str, u32)> = []
+    for s in b.sheets { sheets.push((s.name.clone(), s.id)) }
+    Scope { sheets, names: b.names.clone() }
+}
+
+pub fn Sheet.col_rev(s: Sheet, c: u32) -> u64 { s.all_revs + (if c.to_u64() < s.col_revs.len() { s.col_revs[c.to_u64()] } else { 0 }) }
+
+/// Whether a row is under the filter.
+pub fn Sheet.filtered(s: Sheet, r: u32) -> bool { if s.filter is .Some(a) { r > a.r0 && r <= a.r1 } else { false } }
+
+priv fn note_col(mut s: Sheet, c: u32) {
+    while s.col_revs.len() <= c.to_u64() { s.col_revs.push(0) }
+    s.col_revs[c.to_u64()] += 1
+}
+
+pub fn Sheet.value(s: Sheet, r: u32, c: u32) -> Value {
+    match s.cell(r, c) { .Some(x) => x.v.clone(), .None => .Empty }
+}
+
+/// The formula in a cell, without `=`.
+pub fn Sheet.formula(s: Sheet, r: u32, c: u32) -> Option<str> {
+    let .Some(x) = s.cell(r, c) else { return .None }
+    if x.f == 0 || x.f & FILLED != 0 { return .None }
+    .Some(s.forms[x.f.to_u64() - 1].src.clone())
+}
+
+/// The look of a cell: its own, or that of its row or column.
+pub fn Sheet.style(s: Sheet, r: u32, c: u32) -> u32 {
+    let own: Option<u32> = .None
+    s.scan(r.to_u64(), c.to_u64(), c.to_u64() + 1, false) { _, x =>
+        own = .Some(x.s)
+        false
+    }
+    own ?? s.bare_style(r, c)
+}
+
+/// The look of an empty cell: that of its row or column.
+pub fn Sheet.bare_style(s: Sheet, r: u32, c: u32) -> u32 {
+    let st = s.row_look(r.to_u64()).s
+    if st != 0 { st } else if c.to_u64() < s.cols.len() { s.cols[c.to_u64()].s } else { 0 }
+}
+
+/// The block that a merged cell takes, or the cell alone.
+pub fn Sheet.merged(s: Sheet, r: u32, c: u32) -> Area {
+    for m in s.merges { if m.has(r, c) { return m } }
+    Area.cell(r, c)
+}
+
+pub fn Book.style_of(b: Book, i: u32) -> Style { if i.to_u64() < b.styles.len() { b.styles[i.to_u64()] } else { Style {} } }
+
+/// The place of a look, which is new if no cell had it.
+pub fn Book.intern(mut b: Book, st: Style) -> u32 {
+    let i = b.styles.len()
+    while i > 0 {
+        i -= 1
+        if b.styles[i] == st { return i.to_u32() }
+    }
+    b.styles.push(st)
+    b.styles.len().to_u32() - 1
+}
+
+pub fn Book.format_id(mut b: Book, code: str) -> u32 {
+    let code: str = if std.text.eq_ignore_ascii_case(code, "General") { "" } else { code }
+    for i in 0..b.formats.len() { if b.formats[i].code == code { return i.to_u32() } }
+    b.formats.push(NumFmt.parse(code))
+    b.formats.len().to_u32() - 1
+}
+
+/// What a cell shows.
+pub fn Book.shown(b: Book, v: Value, style: u32) -> Shown {
+    match v {
+        .Num(n) => b.formats[b.style_of(style).format.to_u64()].number(n)
+        .Text(s) => {
+            let f = b.style_of(style).format.to_u64()
+            Shown { text: if f == 0 { s.clone() } else { b.formats[f].words(s) } }
+        }
+        _ => Shown { text: v.text() }
+    }
+}
+
+pub fn Book.shown_at(b: Book, sheet: u64, r: u32, c: u32) -> str {
+    let s = b.sheets[sheet]
+    match s.cell(r, c) { .Some(x) => b.shown(x.v, x.s).text, .None => "" }
+}
+
+/// The text to edit a cell with: typing it again gives the same cell.
+pub fn Book.input_at(b: Book, sheet: u64, r: u32, c: u32) -> str {
+    let s = b.sheets[sheet]
+    if s.formula(r, c) is .Some(f) { return "=${f}" }
+    let .Some(x) = s.cell(r, c) else { return "" }
+    match x.v {
+        .Num(n) => {
+            let f = b.formats[b.style_of(x.s).format.to_u64()]
+            if !f.shows_number() { return f.number(n).text }
+            if f.is_percent() { return "${trim_zeros(fixed(n * 100.0, 10))}%" }
+            if f.is_date() && n >= 0.0 && n < 2_958_466.0 {
+                let (time, day) = f.shows()
+                let whole = std.f64.floor(n)
+                let second = std.f64.round((n - whole) * 86_400.0) % 60.0 != 0.0
+                let clock: str = if second { "h:mm:ss" } else { "h:mm" }
+                if n < 1.0 || !day { return if n < 1.0 || !time { NumFmt.parse(clock).number(n).text } else { NumFmt.parse("[h]:mm:ss").number(n).text } }
+                let date: str = if f.code.starts_with("yyyy") || whole < 61.0 { "yyyy-mm-dd" } else if b.day_first { "d/m/yyyy" } else { "m/d/yyyy" }
+                return if time || n != whole { NumFmt.parse("${date} ${clock}").number(n).text } else { NumFmt.parse(date).number(n).text }
+            }
+            exact(n)
+        }
+        .Text(t) => if needs_mark(t, b.day_first) && !b.formats[b.style_of(x.s).format.to_u64()].is_text() { "'${t}" } else { t.clone() }
+        _ => x.v.text()
+    }
+}
+
+/// Whether a text would turn into something else when someone types it.
+priv fn needs_mark(t: str, day_first: bool) -> bool {
+    if t.is_empty() { return false }
+    let c = t.byte(0)
+    if c == '=' || c == '\'' { return true }
+    !(read_typed(t, day_first).v is .Text(_))
+}
+
+// Cells
+
+/// Puts a text in a cell without a step to undo.
+pub fn Book.set_text(mut b: Book, si: u64, r: u32, c: u32, t: str) {
+    let style = b.sheets[si].style(r, c)
+    set_cell(mut b.sheets[si], r, c, Cell { v: .Text(t.clone()), s: style })
+}
+
+priv fn count_formula(mut s: Sheet, c: u32, by: i64) {
+    let ci = c.to_u64()
+    while s.in_col.len() <= ci { s.in_col.push(0) }
+    s.in_col[ci] = std.num.max(s.in_col[ci].to_i64() + by, 0).to_u32()
+}
+
+/// Empties the cells that a formula fills, but not its own.
+priv fn unfill(mut s: Sheet, f: u64) {
+    let rows = s.forms[f].rows
+    let cols = s.forms[f].cols
+    if rows == 1 && cols == 1 { return }
+    let r = s.forms[f].row
+    let c = s.forms[f].col
+    s.forms[f].rows = 1
+    s.forms[f].cols = 1
+    let mark = (f.to_u32() + 1) | FILLED
+    for i in r..r + rows {
+        for j in c..c + cols {
+            if s.cell(i, j) is .Some(x) && x.f == mark {
+                let style = x.s
+                set_cell(mut s, i, j, Cell { s: style })
+            }
+        }
+    }
+}
+
+/// Writes one cell. The answer writes the old one back.
+priv fn put_cell(mut b: Book, si: u64, move p: Put, scope: Scope) -> Put {
+    let old = Put { r: p.r, c: p.c }
+    let was: u32 = 0
+    if b.sheets[si].cell(p.r, p.c) is .Some(x) {
+        old.s = x.s
+        was = x.f
+        if x.f & FILLED == 0 { old.v = x.v.clone() }
+    }
+    if was != 0 && was & FILLED == 0 {
+        let f = was.to_u64() - 1
+        old.src = .Some(b.sheets[si].forms[f].src.clone())
+        old.multi = b.sheets[si].forms[f].multi
+        unfill(mut b.sheets[si], f)
+        b.sheets[si].forms[f].live = false
+        count_formula(mut b.sheets[si], p.c, -1)
+    }
+    if was & FILLED != 0 {
+        // The formula that filled this cell has to look for room again.
+        let f = (was & ~FILLED).to_u64() - 1
+        b.sheets[si].forms[f].state = .Dirty
+    }
+    let f: u32 = 0
+    if p.src is .Some(src) {
+        let id = b.sheets[si].id
+        let parsed = parse_formula(src, id, scope)
+        let has_value = !(p.v is .Empty)
+        // The value that comes with it is an old one, which serves until it is calculated again.
+        b.sheets[si].forms.push(Formula { src: src.clone(), row: p.r, col: p.c, stale: parsed.opaque && has_value, p: parsed, multi: p.multi })
+        f = b.sheets[si].forms.len().to_u32()
+        count_formula(mut b.sheets[si], p.c, 1)
+    }
+    set_cell(mut b.sheets[si], p.r, p.c, Cell { v: p.v.clone(), f, s: p.s })
+    old
+}
+
+/// Finds the places of a sheet's formulas again, after rows or columns moved.
+pub fn Sheet.reindex(mut s: Sheet) {
+    s.in_col.clear()
+    if s.forms.is_empty() { return }
+    for f in mut s.forms { f.live = false }
+    let here: Vec<(u64, u64, u32)> = []
+    s.each_counting(0, s.rows.len()) { r, row =>
+        s.scan_row(row, 0, MAX_COLS.to_u64(), false) { c, x =>
+            if x.f != 0 && x.f & FILLED == 0 { here.push((r, c, x.f)) }
+            true
+        }
+    }
+    for h in here {
+        let i = h.2.to_u64() - 1
+        s.forms[i].live = true
+        s.forms[i].row = h.0.to_u32()
+        s.forms[i].col = h.1.to_u32()
+        count_formula(mut s, h.1.to_u32(), 1)
+    }
+}
+
+/// Takes the results of formulas out of the cells around them before cells move.
+priv fn unfill_all(mut s: Sheet) {
+    for f in 0..s.forms.len() { if s.forms[f].live { unfill(mut s, f) } }
+}
+
+priv fn touch(mut s: Sheet) {
+    s.all_revs += 1
+    s.cells_changed = true
+    s.rev += 1
+}
+
+/// What a change means for formulas elsewhere.
+pub struct Effect { pub areas: Vec<Dep> = [], pub all: bool = false }
+
+/// Makes a change. The answer takes it back.
+pub fn Book.apply(mut b: Book, move change: Change, mut e: Effect) -> Change {
+    match move change {
+        .Cells { sheet, puts } => {
+            let .Some(si) = b.index(sheet) else { return .Cells { sheet, puts: [] } }
+            let names = b.scope()
+            let back: Vec<Put> = []
+            let many = puts.len() > 64
+            let box_ = Area.cell(0, 0)
+            for i in 0..puts.len() {
+                let at = Area.cell(puts[i].r, puts[i].c)
+                if many { box_ = if i == 0 { at } else { box_.join(at) } } else { e.areas.push(Dep { sheet, area: at }) }
+                back.push(put_cell(mut b, si, puts[i].clone(), names))
+                cool(mut b.sheets[si])
+            }
+            if many { e.areas.push(Dep { sheet, area: box_ }) }
+            back.reverse()
+            touch(mut b.sheets[si])
+            .Cells { sheet, puts: back }
+        }
+        .AddRows { sheet, at, rows } => {
+            let count = rows.len().to_u32()
+            let .Some(si) = b.index(sheet) else { return .CutRows { sheet, at, count: 0 } }
+            unfill_all(mut b.sheets[si])
+            let wide = width_of(b.sheets[si], rows)
+            b.sheets[si].extent.1 = std.num.max(b.sheets[si].extent.1, wide)
+            let _ = splice_rows(mut b.sheets[si], at.to_u64(), 0, rows)
+            moved(mut b.sheets[si], Splice { rows: true, at, count: count.to_i64() })
+            e.all = true
+            .CutRows { sheet, at, count }
+        }
+        .CutRows { sheet, at, count } => {
+            let .Some(si) = b.index(sheet) else { return .AddRows { sheet, at, rows: no_rows() } }
+            unfill_all(mut b.sheets[si])
+            // Rows that leave the sheet have their cells in blocks, which stay.
+            cool_rows(mut b.sheets[si], at.to_u64(), at.to_u64() + count.to_u64())
+            let gone = splice_rows(mut b.sheets[si], at.to_u64(), count.to_u64(), no_rows())
+            gone.grow(count.to_u64())
+            moved(mut b.sheets[si], Splice { rows: true, at, count: 0 - count.to_i64() })
+            e.all = true
+            .AddRows { sheet, at, rows: gone }
+        }
+        .AddCols { sheet, at, cols, rows, width } => {
+            let count = cols.len().to_u32()
+            let .Some(si) = b.index(sheet) else { return .CutCols { sheet, at, count: 0, rows: no_rows(), width } }
+            unfill_all(mut b.sheets[si])
+            let i = at.to_u64()
+            // The step back finds the rows as they are now.
+            b.sheets[si].cool_all()
+            let had = b.sheets[si].rows.clone()
+            let wide = b.sheets[si].width
+            let rows_were = rows.len() > 0
+            b.sheets[si].extent.1 = std.num.max(b.sheets[si].extent.1, at) + count
+            if rows.len() > 0 {
+                b.sheets[si].rows = rows
+                b.sheets[si].hot = []
+            } else {
+                for r in 0..b.sheets[si].rows.len() {
+                    let row = b.sheets[si].row_at(r)
+                    let n = b.sheets[si].row_len(row)
+                    if n < i || n == 0 { continue }
+                    let line = b.sheets[si].line_of(row, 0, n)
+                    let like = if i > 0 { line[i - 1].s } else { 0 }
+                    if n == i && like == 0 { continue }
+                    let tail = split_cells(mut line, i)
+                    for k in 0..cols.len() { line.push(Cell { s: if like != 0 { like } else { cols[k].s } }) }
+                    line.append_move(move tail)
+                    put_line(mut b.sheets[si], r, line)
+                    cool(mut b.sheets[si])
+                }
+            }
+            if b.sheets[si].cols.len() > i || !cols.is_empty() {
+                while b.sheets[si].cols.len() < i { b.sheets[si].cols.push(Col {}) }
+                let tail = b.sheets[si].cols.slice(i, b.sheets[si].cols.len())
+                b.sheets[si].cols.truncate(i)
+                b.sheets[si].cols.append_copy(cols)
+                b.sheets[si].cols.append_copy(tail)
+            }
+            moved(mut b.sheets[si], Splice { rows: false, at, count: count.to_i64() })
+            b.sheets[si].look_changed = true
+            e.all = true
+            if rows_were { b.sheets[si].width = width }
+            .CutCols { sheet, at, count, rows: had, width: wide }
+        }
+        .CutCols { sheet, at, count, rows, width } => {
+            let .Some(si) = b.index(sheet) else { return .AddCols { sheet, at, cols: [], rows: no_rows(), width } }
+            unfill_all(mut b.sheets[si])
+            let i = at.to_u64()
+            let n = count.to_u64()
+            b.sheets[si].cool_all()
+            let had = b.sheets[si].rows.clone()
+            let wide = b.sheets[si].width
+            let rows_were = rows.len() > 0
+            if rows.len() > 0 { b.sheets[si].rows = rows } else { for r in 0..had.len() {
+                let row = b.sheets[si].row_at(r)
+                let len = b.sheets[si].row_len(row)
+                if len <= i { continue }
+                let line = b.sheets[si].line_of(row, 0, len)
+                let tail = split_cells(mut line, i)
+                if tail.len() > n { line.append_move(split_cells(mut tail, n)) }
+                put_line(mut b.sheets[si], r, line)
+                cool(mut b.sheets[si])
+            } }
+            let cols: Vec<Col> = []
+            for k in i..i + n { cols.push(if k < b.sheets[si].cols.len() { b.sheets[si].cols[k] } else { Col {} }) }
+            if b.sheets[si].cols.len() > i {
+                let len = b.sheets[si].cols.len()
+                let tail: Vec<Col> = if len > i + n { b.sheets[si].cols.slice(i + n, len) } else { [] }
+                b.sheets[si].cols.truncate(i)
+                b.sheets[si].cols.append_copy(tail)
+            }
+            moved(mut b.sheets[si], Splice { rows: false, at, count: 0 - count.to_i64() })
+            b.sheets[si].look_changed = true
+            e.all = true
+            if rows_were { b.sheets[si].width = width }
+            .AddCols { sheet, at, cols, rows: had, width: wide }
+        }
+        .Reorder { sheet, at, order, rows } => {
+            let back: Vec<u32> = Vec.filled(order.len(), 0)
+            for i in 0..order.len() { back[order[i].to_u64()] = i.to_u32() }
+            let .Some(si) = b.index(sheet) else { return .Reorder { sheet, at, order: back, rows: no_rows() } }
+            unfill_all(mut b.sheets[si])
+            // Lines in their first order take much less room than in another, so the step back keeps them.
+            b.sheets[si].cool_all()
+            let had = no_rows()
+            if order.len() > 4096 && b.sheets[si].rows.in_order() { had = b.sheets[si].rows.clone() }
+            if rows.len() > 0 { b.sheets[si].rows = rows } else { reorder_rows(mut b.sheets[si], at.to_u64(), order) }
+            b.sheets[si].extent_known = false
+            b.sheets[si].reindex()
+            touch(mut b.sheets[si])
+            e.all = true
+            .Reorder { sheet, at, order: back, rows: had }
+        }
+        .Formulas { list } => {
+            let names = b.scope()
+            let back: Vec<NewSource> = []
+            for n in list {
+                let .Some(si) = b.index(n.sheet) else { continue }
+                let i = n.f.to_u64() - 1
+                back.push(NewSource { sheet: n.sheet, f: n.f, src: b.sheets[si].forms[i].src.clone() })
+                b.sheets[si].forms[i].p = parse_formula(n.src, n.sheet, names)
+                b.sheets[si].forms[i].src = n.src.clone()
+                b.sheets[si].forms[i].state = .Dirty
+                touch(mut b.sheets[si])
+            }
+            e.all = true
+            .Formulas { list: back }
+        }
+        .Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden, filter } => {
+            let .Some(si) = b.index(sheet) else { return .Look { sheet, cols, merges, freeze_rows, freeze_cols, name, hidden, filter } }
+            let back = b.look(si)
+            b.sheets[si].cols = cols.clone()
+            b.sheets[si].merges = merges.clone()
+            b.sheets[si].freeze_rows = freeze_rows
+            b.sheets[si].freeze_cols = freeze_cols
+            if b.sheets[si].name != name { e.all = true }
+            b.sheets[si].name = name.clone()
+            b.sheets[si].hidden = hidden
+            b.sheets[si].filter = filter
+            b.sheets[si].look_changed = true
+            b.sheets[si].rev += 1
+            back
+        }
+        .Marks { sheet, merges, filter, freeze_rows, freeze_cols } => {
+            let .Some(si) = b.index(sheet) else { return .Marks { sheet, merges, filter, freeze_rows, freeze_cols } }
+            let s = b.sheets[si]
+            let back = Change.Marks { sheet, merges: s.merges.clone(), filter: s.filter, freeze_rows: s.freeze_rows, freeze_cols: s.freeze_cols }
+            b.sheets[si].merges = merges.clone()
+            b.sheets[si].filter = filter
+            b.sheets[si].freeze_rows = freeze_rows
+            b.sheets[si].freeze_cols = freeze_cols
+            b.sheets[si].look_changed = true
+            b.sheets[si].rev += 1
+            back
+        }
+        .Looks { sheet, list } => {
+            let .Some(si) = b.index(sheet) else { return .Looks { sheet, list: [] } }
+            let back: Vec<Tint> = []
+            for p in list {
+                let was = b.sheets[si].own_style(p.r, p.c)
+                back.push(Tint { r: p.r, c: p.c, s: was })
+                // The bytes of a CSV row do not depend on looks.
+                set_look(mut b.sheets[si], p.r, p.c, p.s, b.style_of(was).format == b.style_of(p.s).format)
+                cool(mut b.sheets[si])
+            }
+            touch(mut b.sheets[si])
+            back.reverse()
+            .Looks { sheet, list: back }
+        }
+        .Dyes { sheet, dyes } => {
+            let .Some(si) = b.index(sheet) else { return .Dyes { sheet, dyes: [] } }
+            let back = std.mem.replace(mut b.sheets[si].dyes, dyes)
+            let other = false
+            for d in b.sheets[si].dyes { for p in d.swaps { if b.style_of(p.0).format != b.style_of(p.1).format { other = true } } }
+            b.sheets[si].dyed = other
+            touch(mut b.sheets[si])
+            .Dyes { sheet, dyes: back }
+        }
+        .Lines { sheet, list } => {
+            if b.index(sheet) is .Some(si) { turn_back(mut b.sheets[si], list) }
+            .Formulas { list: [] }
+        }
+        .Heights { sheet, list } => {
+            let .Some(si) = b.index(sheet) else { return .Heights { sheet, list: [] } }
+            let back: Vec<Height> = []
+            for h in list {
+                back.push(b.sheets[si].height_of(h.row))
+                let level = b.sheets[si].row_look(h.row.to_u64()).level
+                b.sheets[si].dress_row(h.row.to_u64(), RowLook { h: h.h, level, s: h.s }, h.hidden)
+            }
+            touch(mut b.sheets[si])
+            back.reverse()
+            .Heights { sheet, list: back }
+        }
+        .AddSheet { at, sheet } => {
+            let _ = try b.sheets.insert(at, sheet)
+            e.all = true
+            .CutSheet { at }
+        }
+        .CutSheet { at } => {
+            let gone = b.sheets.try_remove(at) ?? Sheet { id: 0, name: "" }
+            if b.active >= b.sheets.len() && b.active > 0 { b.active = b.sheets.len() - 1 }
+            e.all = true
+            .AddSheet { at, sheet: gone }
+        }
+        .MoveSheet { from, to } => {
+            if b.sheets.try_remove(from) is .Some(s) { let _ = try b.sheets.insert(to, s.clone()) }
+            .MoveSheet { from: to, to: from }
+        }
+        .Names { names } => {
+            let back = std.mem.replace(mut b.names, names.clone())
+            e.all = true
+            .Names { names: back }
+        }
+    }
+}
+
+/// A change to the sheet's look that leaves it as it is, to start one from.
+pub fn Book.look(b: Book, si: u64) -> Change {
+    let s = b.sheets[si]
+    .Look { sheet: s.id, cols: s.cols.clone(), merges: s.merges.clone(), freeze_rows: s.freeze_rows, freeze_cols: s.freeze_cols, name: s.name.clone(), hidden: s.hidden, filter: s.filter }
+}
+
+priv fn moved(mut s: Sheet, by: Splice) {
+    s.extent_known = false
+    s.reindex()
+    if !by.rows && by.at < s.width { s.width = spliced_count(s.width, by) }
+    // What comes back after it went, or the other way round, moves nothing.
+    let n = s.splices.len()
+    if n > 0 && s.splices[n - 1].rows == by.rows && s.splices[n - 1].at == by.at && s.splices[n - 1].count == 0 - by.count { s.splices.truncate(n - 1) } else { s.splices.push(by) }
+    s.look_changed = true
+    touch(mut s)
+}
+
+priv fn split_cells(mut cells: Vec<Cell>, at: u64) -> Vec<Cell> {
+    let tail: Vec<Cell> = []
+    for i in at..cells.len() { tail.push(std.mem.replace(mut cells[i], Cell {})) }
+    cells.truncate(at)
+    tail
+}
+
+// Steps
+
+pub const UNDO_LIMIT: u64 = 200
+
+/// Makes changes as one step that can be undone.
+pub fn Book.step(mut b: Book, label: str, sheet: u32, area: Area, move changes: Vec<Change>) needs { std.tasks.Tasks } {
+    let moves = moves_rows(changes)
+    let back = b.make(move changes)
+    b.undo.push(Step { changes: back, sheet, area, rev: b.rev, label: label.clone() })
+    if b.undo.len() > UNDO_LIMIT { let _ = b.undo.try_remove(0) }
+    b.redo.clear()
+    b.top_rev += 1
+    b.rev = b.top_rev
+    b.rest(moves)
+}
+
+/// Makes changes, and gives those that take them back.
+priv fn Book.make(mut b: Book, move changes: Vec<Change>) -> Vec<Change> needs { std.tasks.Tasks } {
+    let e = Effect {}
+    let back: Vec<Change> = []
+    for c in move changes {
+        let other = b.apply(move c, mut e)
+        // Lines that this took from the file go back there once the rest is undone.
+        b.take_lines(mut back)
+        back.push(move other)
+    }
+    b.recalc(e.areas, e.all)
+    // The results of formulas may fill cells too.
+    b.take_lines(mut back)
+    back.reverse()
+    back
+}
+
+priv fn Book.take_lines(mut b: Book, mut to: Vec<Change>) {
+    for s in mut b.sheets {
+        if s.turned.is_empty() { continue }
+        to.push(.Lines { sheet: s.id, list: std.mem.replace(mut s.turned, []) })
+    }
+}
+
+priv fn moves_rows(changes: Vec<Change>) -> bool {
+    for c in changes { if c is .Reorder { .. } || c is .AddCols { .. } || c is .CutCols { .. } { return true } }
+    false
+}
+
+/// Puts things in order after a change. `moved` says that it may have made new lists of all rows.
+priv fn Book.rest(mut b: Book, moved: bool) {
+    let large = false
+    for i in 0..b.sheets.len() {
+        find_extent(mut b.sheets[i])
+        b.tidy(i)
+        if b.sheets[i].rows.len() > 1_000_000 { large = true }
+    }
+    // Lists of all rows are too large to keep their room for later.
+    if large && moved { let _ = std.mem.trim_heap() }
+}
+
+/// Makes one step of all steps after the first `since` ones.
+pub fn Book.fuse(mut b: Book, since: u64, label: str) {
+    while b.undo.len() > since + 1 {
+        let .Some(last) = b.undo.try_pop() else { return }
+        let i = b.undo.len() - 1
+        let all: Vec<Change> = []
+        all.append_move(last.changes)
+        all.append_move(std.mem.replace(mut b.undo[i].changes, []))
+        b.undo[i].changes = all
+    }
+    if b.undo.len() == since + 1 { b.undo[since].label = label.clone() }
+}
+
+/// Takes the last step back, or with `again` makes it again. The answer says what to show.
+pub fn Book.unstep(mut b: Book, again: bool) -> Option<(u32, Area)> needs { std.tasks.Tasks } {
+    let last = if again { b.redo.try_pop() } else { b.undo.try_pop() }
+    let .Some(s) = last else { return .None }
+    let area_of = (s.sheet, s.area)
+    let moves = moves_rows(s.changes)
+    let back = b.make(std.mem.replace(mut s.changes, []))
+    let other = Step { changes: back, sheet: s.sheet, area: s.area, rev: b.rev, label: s.label.clone() }
+    b.rev = s.rev
+    if again { b.undo.push(move other) } else { b.redo.push(move other) }
+    b.rest(moves)
+    .Some((area_of.0, area_of.1))
+}

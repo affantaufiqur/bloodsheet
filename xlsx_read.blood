@@ -1,0 +1,524 @@
+/// Reads XLSX files.
+namespace bloodsheet
+
+/// A link from one part of the package to another.
+pub struct Link { pub id: str, pub kind: str, pub target: str, pub outside: bool }
+
+pub fn part_folder(part: str) -> str {
+    match try part.rfind("/") { .Ok(i) => cut(part, 0, i + 1), .Err(_) => "" }
+}
+
+pub fn links_part(part: str) -> str {
+    let f = part_folder(part)
+    "${f}_rels/${cut(part, f.len(), part.len())}.rels"
+}
+
+/// A path without `.` and `..`, from the folder of a part.
+pub fn resolve(folder: str, target: str) -> str {
+    let path: str = if target.starts_with("/") { cut(target, 1, target.len()) } else { "${folder}${target}" }
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if p == ".." { let _ = out.try_pop() } else if p != "." && !p.is_empty() { out.push(p.clone()) }
+    }
+    std.text.join(out, "/")
+}
+
+pub fn Package.links(p: Package, part: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let .Some(s) = p.text(links_part(part)) else { return out }
+    let folder = part_folder(part)
+    let x = Xml {}
+    while x.next(s) {
+        if !x.opens(s, "Relationship") { continue }
+        let kind = x.attr(s, "Type") ?? ""
+        let i = match try kind.rfind("/") { .Ok(k) => k + 1, .Err(_) => 0 }
+        let outside = (x.attr(s, "TargetMode") ?? "") == "External"
+        let target = x.attr(s, "Target") ?? ""
+        out.push(Link { id: x.attr(s, "Id") ?? "", kind: cut(kind, i, kind.len()), target: if outside { target } else { resolve(folder, target) }, outside })
+    }
+    out
+}
+
+pub fn linked(links: Vec<Link>, kind: str) -> Option<str> {
+    for l in links { if l.kind == kind && !l.outside { return .Some(l.target.clone()) } }
+    .None
+}
+
+// Colors
+
+priv const PALETTE: [u32; 64] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF
+    0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080, 0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF
+    0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF, 0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99
+    0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696, 0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333
+]
+
+priv fn parse_rgb(t: str) -> u32 {
+    let s = if t.len() > 6 { cut_bytes(t, t.len() - 6, t.len()) } else { t.clone() }
+    let n: Option<u64> = try std.num.parse_u64_radix(s, 16)
+    if n is .Some(c) { 0xff000000 | c.to_u32() } else { 0 }
+}
+
+/// The colors of a theme in the order that cells number them.
+priv fn read_theme(s: str) -> Vec<u32> {
+    let out: Vec<u32> = [0xffffffff, 0xff000000, 0xffe7e6e6, 0xff44546a, 0xff4472c4, 0xffed7d31, 0xffa5a5a5, 0xffffc000, 0xff5b9bd5, 0xff70ad47, 0xff0563c1, 0xff954f72]
+    let names: Vec<str> = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"]
+    let x = Xml {}
+    let at: Option<u64> = .None
+    while x.next(s) {
+        if x.closes(s, "clrScheme") { break }
+        if !(x.kind is .Open) { continue }
+        for i in 0..names.len() { if x.is(s, names[i]) { at = .Some(i) } }
+        let c = if x.is(s, "srgbClr") { x.attr(s, "val") } else if x.is(s, "sysClr") { x.attr(s, "lastClr") } else { Option<str>.None }
+        if c is .Some(t) && at is .Some(i) { out[i] = parse_rgb(t) }
+    }
+    out
+}
+
+/// Makes a color lighter, or darker below 0.
+pub fn tint(c: u32, t: f64) -> u32 {
+    if t == 0.0 { return c }
+    let r = ((c >> 16) & 255).to_f64() / 255.0
+    let g = ((c >> 8) & 255).to_f64() / 255.0
+    let b = (c & 255).to_f64() / 255.0
+    let hi = std.f64.max(r, std.f64.max(g, b))
+    let lo = std.f64.min(r, std.f64.min(g, b))
+    let l = (hi + lo) / 2.0
+    let h: f64 = 0.0
+    let s: f64 = 0.0
+    let d = hi - lo
+    if d > 0.0 {
+        s = d / (1.0 - std.f64.abs(2.0 * l - 1.0))
+        h = if hi == r { ((g - b) / d + 6.0) % 6.0 } else if hi == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    }
+    l = if t < 0.0 { l * (1.0 + t) } else { l + (1.0 - l) * t }
+    let k = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let x = k * (1.0 - std.f64.abs(h % 2.0 - 1.0))
+    let m = l - k / 2.0
+    let (p, q, u) = if h < 1.0 { (k, x, 0.0f64) } else if h < 2.0 { (x, k, 0.0f64) } else if h < 3.0 { (0.0f64, k, x) } else if h < 4.0 { (0.0f64, x, k) } else if h < 5.0 { (x, 0.0f64, k) } else { (k, 0.0f64, x) }
+    0xff000000 | (part_of_color(p + m) << 16) | (part_of_color(q + m) << 8) | part_of_color(u + m)
+}
+
+priv fn part_of_color(v: f64) -> u32 { std.f64.round(std.f64.min(std.f64.max(v, 0.0), 1.0) * 255.0).to_u32() }
+
+// Looks
+
+priv struct Font { bold: bool = false, italic: bool = false, under: bool = false, strike: bool = false, size: u32 = 0, color: u32 = 0 }
+
+priv struct Looks { theme: Vec<u32>, palette: Vec<u32> }
+
+priv fn Looks.color(l: Looks, x: Xml, s: str) -> u32 {
+    if x.attr(s, "rgb") is .Some(t) { return parse_rgb(t) }
+    if x.attr_span(s, "theme") is .Some(_) {
+        let i = x.count(s, "theme")
+        return if i < l.theme.len() { tint(l.theme[i], x.number(s, "tint") ?? 0.0) } else { 0 }
+    }
+    if x.attr_span(s, "indexed") is .Some(_) {
+        let i = x.count(s, "indexed")
+        if i < l.palette.len() { return l.palette[i] }
+        if i < 64 { return 0xff000000 | PALETTE[i] }
+    }
+    0
+}
+
+priv fn read_font(mut x: Xml, s: str, l: Looks) -> Font {
+    let f = Font {}
+    if x.empty { return f }
+    while x.next(s) && !x.closes(s, "font") {
+        if !(x.kind is .Open) { continue }
+        let on = x.yes(s, "val", true) && !(x.attr(s, "val") is .Some("none"))
+        if x.is(s, "b") { f.bold = on } else if x.is(s, "i") { f.italic = on } else if x.is(s, "u") { f.under = on } else if x.is(s, "strike") { f.strike = on }
+            else if x.is(s, "sz") { f.size = std.f64.round((x.number(s, "val") ?? 0.0) * 2.0).to_u32() } else if x.is(s, "color") { f.color = l.color(x, s) }
+    }
+    f
+}
+
+/// Reads styles.xml: each look of the file at its own place.
+priv fn read_styles(mut b: Book, s: str, theme: str) {
+    let l = Looks { theme: read_theme(theme), palette: [] }
+    let codes: Map<u64, str> = Map.new()
+    let fonts: Vec<Font> = []
+    let fills: Vec<u32> = []
+    let borders: Vec<u8> = []
+    let styles: Vec<Style> = []
+    let formats: Map<u64, u32> = Map.new()
+    let x = Xml {}
+    // The palette stands at the end but colors before it need it.
+    if s.contains("indexedColors") { while x.next(s) { if x.opens(s, "rgbColor") { l.palette.push(parse_rgb(x.attr(s, "rgb") ?? "")) } } }
+    x = Xml {}
+    let where_: u8 = 0
+    while x.next(s) {
+        if x.kind is .Close {
+            if x.is(s, "cellStyleXfs") || x.is(s, "cellXfs") || x.is(s, "dxfs") { where_ = 0 }
+            continue
+        }
+        if !(x.kind is .Open) { continue }
+        if x.is(s, "cellXfs") { where_ = if x.empty { 0 } else { 1 } }
+        if x.is(s, "cellStyleXfs") || x.is(s, "dxfs") { where_ = if x.empty { 0 } else { 2 } }
+        if where_ == 2 { continue }
+        if x.is(s, "numFmt") { codes.put(x.count(s, "numFmtId"), x.attr(s, "formatCode") ?? "") }
+        if x.is(s, "font") { fonts.push(read_font(mut x, s, l)) } else if x.is(s, "fill") {
+            let fill: u32 = 0
+            let solid = false
+            if !x.empty {
+                while x.next(s) && !x.closes(s, "fill") {
+                    if x.opens(s, "patternFill") { solid = !((x.attr(s, "patternType") ?? "none") is "none") }
+                    if x.opens(s, "fgColor") && solid { fill = l.color(x, s) }
+                    // Of a gradient the first color.
+                    if x.opens(s, "color") && fill == 0 { fill = l.color(x, s) }
+                }
+            }
+            fills.push(fill)
+        } else if x.is(s, "border") {
+            let lines: u8 = 0
+            if !x.empty {
+                while x.next(s) && !x.closes(s, "border") {
+                    if !(x.kind is .Open) || (x.attr(s, "style") ?? "none") == "none" { continue }
+                    if x.is(s, "left") || x.is(s, "start") { lines |= 1 }
+                    if x.is(s, "right") || x.is(s, "end") { lines |= 2 }
+                    if x.is(s, "top") { lines |= 4 }
+                    if x.is(s, "bottom") { lines |= 8 }
+                }
+            }
+            borders.push(lines)
+        } else if x.is(s, "xf") && where_ == 1 {
+            let st = Style { base: styles.len().to_u32() }
+            let id = x.count(s, "numFmtId")
+            if formats.lookup(id) is .Some(f) { st.format = f } else {
+                let code: str = if codes.lookup(id) is .Some(c) { c } else { builtin_format(id.to_u32()) }
+                st.format = b.format_id(code)
+                formats.put(id, st.format)
+            }
+            let i = x.count(s, "fontId")
+            if i < fonts.len() {
+                let f = fonts[i]
+                st.bold = f.bold
+                st.italic = f.italic
+                st.underline = f.under
+                st.strike = f.strike
+                st.color = f.color
+                st.size = f.size
+            }
+            i = x.count(s, "fillId")
+            if i < fills.len() { st.fill = fills[i] }
+            i = x.count(s, "borderId")
+            if i < borders.len() { st.lines = borders[i] }
+            if !x.empty {
+                while x.next(s) && !x.closes(s, "xf") {
+                    if !x.opens(s, "alignment") { continue }
+                    match x.attr(s, "horizontal") ?? "" {
+                        "left" | "fill" | "justify" | "distributed" => st.align = 1
+                        "center" | "centerContinuous" => st.align = 2
+                        "right" => st.align = 3
+                        _ => {}
+                    }
+                    match x.attr(s, "vertical") ?? "" { "center" | "distributed" | "justify" => st.valign = 1, "top" => st.valign = 2, _ => {} }
+                    st.wrap = x.yes(s, "wrapText", false)
+                }
+            }
+            styles.push(st)
+        }
+    }
+    if styles.is_empty() { styles.push(Style {}) }
+    // Sizes and colors like the first look's are the usual ones.
+    b.font_size = if styles[0].size == 0 { 22 } else { styles[0].size }
+    let usual = styles[0].color
+    for i in 0..styles.len() {
+        if styles[i].size == b.font_size { styles[i].size = 0 }
+        if styles[i].color == usual || styles[i].color == 0xff000000 { styles[i].color = 0 }
+    }
+    b.file_styles = styles.len().to_u32()
+    b.styles = styles
+}
+
+// Cells
+
+/// A text whose parts may have looks of their own, without the readings of Japanese text.
+priv fn read_rich(mut x: Xml, s: str, end: str) -> str {
+    if x.empty { return "" }
+    let out = ""
+    while x.next(s) && !x.closes(s, end) {
+        if x.opens(s, "rPh") { x.skip(s) } else if x.opens(s, "t") { out.push(x.inner(s)) }
+    }
+    from_excel(out)
+}
+
+pub fn read_strings(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let x = Xml {}
+    while x.next(s) { if x.opens(s, "si") { out.push(read_rich(mut x, s, "si")) } }
+    out
+}
+
+/// How wide a column is, from the characters that fit.
+priv fn char_width(w: f64) -> f32 { std.f64.trunc((256.0 * w + 18.0) / 256.0 * 7.0).to_f32() }
+priv fn point_height(h: f64) -> f32 { (h * 4.0 / 3.0).to_f32() }
+
+/// The place of a cell, from a text such as `AB12`.
+priv fn cell_place(s: str, a: u64, z: u64) -> Option<(u32, u32)> {
+    let c: u64 = 0
+    let r: u64 = 0
+    let i = a
+    while i < z && std.text.is_ascii_alpha(s.byte(i)) {
+        c = c * 26 + (std.text.ascii_upper(s.byte(i)) - 'A').to_u64() + 1
+        i += 1
+    }
+    r = digits_at(s, i, z)
+    if c == 0 || c > MAX_COLS.to_u64() || r == 0 || r > XLSX_ROWS.to_u64() { return .None }
+    .Some((r.to_u32() - 1, c.to_u32() - 1))
+}
+
+priv struct Shared { id: u64, r: u32, c: u32, src: str }
+
+priv fn read_sheet(mut b: Book, mut sh: Sheet, s: str, strings: Vec<str>, scope: Scope, epoch: f64) -> bool {
+    let x = Xml {}
+    let row: i64 = -1
+    let hidden_rows = false
+    let shared: Vec<Shared> = []
+    let shared_at: Map<u64, u64> = Map.new()
+    let arrays: Vec<(u64, Area)> = []
+    let n_styles = b.styles.len().to_u32()
+    let is_date: Vec<bool> = []
+    for st in b.styles { is_date.push(b.formats[st.format.to_u64()].is_date()) }
+    sh.col_w = 64.0
+    sh.row_h = 20.0
+    while x.next(s) {
+        if !(x.kind is .Open) { continue }
+        if x.is(s, "c") || x.is(s, "row") {} else if x.is(s, "sheetFormatPr") {
+            if x.number(s, "defaultRowHeight") is .Some(h) && h > 0.0 { sh.row_h = point_height(h) }
+            if x.number(s, "defaultColWidth") is .Some(w) && w > 0.0 { sh.col_w = char_width(w) } else if x.number(s, "baseColWidth") is .Some(w) && w > 0.0 && w < 256.0 { sh.col_w = (std.f64.ceil((w * 7.0 + 5.0) / 8.0) * 8.0).to_f32() }
+            hidden_rows = x.yes(s, "zeroHeight", false)
+        } else if x.is(s, "pane") {
+            if (x.attr(s, "state") ?? "").starts_with("frozen") {
+                sh.freeze_rows = std.num.min(x.count(s, "ySplit"), 1000).to_u32()
+                sh.freeze_cols = std.num.min(x.count(s, "xSplit"), 100).to_u32()
+            }
+        } else if x.is(s, "col") {
+            let from = x.count(s, "min")
+            let to = std.num.min(x.count(s, "max"), MAX_COLS.to_u64())
+            if from < 1 || to < from { continue }
+            let c = Col { hidden: x.yes(s, "hidden", false), level: std.num.min(x.count(s, "outlineLevel"), 7).to_u8() }
+            if x.number(s, "width") is .Some(w) && w > 0.0 { c.w = char_width(w) }
+            let st = x.count(s, "style").to_u32()
+            if st < n_styles { c.s = st }
+            while sh.cols.len() < to { sh.cols.push(Col {}) }
+            for k in from..to + 1 { sh.cols[k - 1] = c }
+        } else if x.is(s, "mergeCell") {
+            if parse_area(x.attr(s, "ref") ?? "") is .Some(a) && !a.is_cell() { sh.merges.push(a) }
+        } else if x.is(s, "autoFilter") {
+            if parse_area(x.attr(s, "ref") ?? "") is .Some(a) { sh.filter = .Some(a) }
+            x.skip(s)
+        } else if x.is(s, "conditionalFormatting") || x.is(s, "dataValidations") || x.is(s, "extLst") || x.is(s, "hyperlinks") { x.skip(s) }
+        if x.is(s, "row") && x.kind is .Open {
+            row += 1
+            if x.attr_span(s, "r") is .Some(p) { row = digits_at(s, p.0, p.1).to_i64() - 1 }
+            if row < 0 || row >= XLSX_ROWS.to_i64() { return false }
+            if hidden_rows { while sh.rows.len() <= row.to_u64() { sh.dress_row(sh.rows.len(), RowLook {}, true) } }
+            let r = row.to_u64()
+            let look = RowLook {}
+            if x.number(s, "ht") is .Some(h) {
+                let px = point_height(h)
+                if px != sh.row_h || x.yes(s, "customHeight", false) { look.h = px }
+            }
+            let hidden = x.yes(s, "hidden", false) || (hidden_rows && x.attr_span(s, "ht") is .None)
+            look.level = std.num.min(x.count(s, "outlineLevel"), 7).to_u8()
+            let st = x.count(s, "s").to_u32()
+            if x.yes(s, "customFormat", false) && st < n_styles { look.s = st }
+            sh.dress_row(r, look, hidden)
+            if x.empty { continue }
+            let col: i64 = -1
+            let line: Vec<Cell> = []
+            // The cells of the row, in a loop of their own for speed.
+            while x.next(s) {
+                if x.kind is .Close { if x.is(s, "row") { break } else { continue } }
+                if !x.opens(s, "c") { continue }
+                col += 1
+                if x.attr_span(s, "r") is .Some(p) {
+                    let .Some(at) = cell_place(s, p.0, p.1) else { return false }
+                    col = at.1.to_i64()
+                }
+                if col >= MAX_COLS.to_i64() { return false }
+                let c = col.to_u64()
+                let style = x.count(s, "s").to_u32()
+                if style >= n_styles { style = 0 }
+                let kind = x.attr_span(s, "t")
+                let cell = Cell { s: style }
+                let src: Option<str> = .None
+                let array: Option<Area> = .None
+                if !x.empty {
+                    let (k0, k1) = kind ?? (0u64, 0u64)
+                    let k = k1 - k0
+                    let t: u8 = if k == 0 { 'n' } else { s.byte(k0) }
+                    while x.next(s) && !x.closes(s, "c") {
+                        if !(x.kind is .Open) { continue }
+                        if x.is(s, "v") {
+                            if x.empty { continue }
+                            // Of `str` and `s` only the second is a place in the list.
+                            if t == 's' && k == 1 {
+                                let i = digits_at(s, x.at, s.len())
+                                let _ = x.next(s)
+                                if x.kind is .Text && i < strings.len() { cell.v = .Text(strings[i].clone()) }
+                                continue
+                            }
+                            let _ = x.next(s)
+                            if !(x.kind is .Text) { if t == 's' { cell.v = .Text("") }; continue }
+                            if t == 'n' {
+                                let v = (try std.num.parse_f64(s[x.from..x.to])).ok() ?? (try std.num.parse_f64(cut(s, x.from, x.to).trim())).ok() ?? 0.0
+                                if epoch != 0.0 && is_date[style.to_u64()] { v += epoch }
+                                cell.v = .Num(v)
+                            } else {
+                                let text = from_excel(unescape(s, x.from, x.to))
+                                cell.v = if t == 'b' { .Bool(text == "1" || text == "true") } else if t == 'e' { if parse_fault(text) is .Some(e) { .Bad(e) } else { .Bad(.Value) } } else { .Text(text.clone()) }
+                                if t == 'd' && read_typed(cut(text, 0, std.num.min(10, text.len())), false).v is .Num(v) { cell.v = .Num(v) }
+                            }
+                        } else if x.is(s, "is") { cell.v = .Text(read_rich(mut x, s, "is")) } else if x.is(s, "f") {
+                            let ft = x.attr(s, "t") ?? ""
+                            let si = x.count(s, "si")
+                            let ref_ = x.attr(s, "ref") ?? ""
+                            let text = from_excel(x.inner(s))
+                            if ft == "dataTable" { continue }
+                            if ft == "shared" {
+                                if !text.is_empty() {
+                                    shared_at.put(si, shared.len())
+                                    shared.push(Shared { id: si, r: row.to_u32(), c: c.to_u32(), src: shown_formula(text) })
+                                } else if shared_at.lookup(si) is .Some(m) { text = shift_formula(shared[m].src, row - shared[m].r.to_i64(), c.to_i64() - shared[m].c.to_i64()) }
+                            }
+                            if ft == "array" { array = .Some(parse_area(ref_) ?? Area.cell(row.to_u32(), c.to_u32())) }
+                            if !text.is_empty() { src = .Some(shown_formula(text)) }
+                        } else { x.skip(s) }
+                    }
+                }
+                if src is .Some(f) {
+                    let p = parse_formula(f, sh.id, scope)
+                    let known = !(cell.v is .Empty)
+                    let form = Formula { src: f, row: row.to_u32(), col: c.to_u32(), v: std.mem.replace(mut cell.v, Value.Empty), stale: false, p, multi: array is .Some(_), state: if known { .Clean } else { .Dirty } }
+                    sh.forms.push(move form)
+                    cell.f = sh.forms.len().to_u32()
+                    count_formula(mut sh, c.to_u32(), 1)
+                    if array is .Some(a) && a.r0 == row.to_u32() && a.c0 == c.to_u32() && !a.is_cell() && a.count() < 1_000_000 { arrays.push((sh.forms.len() - 1, a)) }
+                }
+                if cell.v is .Empty && cell.f == 0 && cell.s == 0 { continue }
+                while line.len() < c { line.push(Cell {}) }
+                if line.len() == c { line.push(move cell) } else { line[c] = move cell }
+            }
+            if !line.is_empty() {
+                sh.extent.1 = std.num.max(sh.extent.1, line.len().to_u32())
+                put_line(mut sh, r, line)
+            }
+        }
+    }
+    // A large sheet keeps no row in work.
+    if !sh.blocks.is_empty() { sh.cool_all() }
+    sh.extent_known = false
+    // The cells that an array formula fills belong to it.
+    for a in arrays {
+        let f = a.0
+        sh.forms[f].rows = a.1.rows()
+        sh.forms[f].cols = a.1.cols()
+        for r in a.1.r0..a.1.r1 + 1 {
+            for c in a.1.c0..a.1.c1 + 1 {
+                if r == a.1.r0 && c == a.1.c0 { continue }
+                let old = Cell {}
+                if sh.cell(r, c) is .Some(y) { old = Cell { v: y.v.clone(), f: (f.to_u32() + 1) | FILLED, s: y.s } } else { old.f = (f.to_u32() + 1) | FILLED }
+                set_cell(mut sh, r, c, move old)
+            }
+        }
+    }
+    true
+}
+
+/// Reads an XLSX file. The error says why it cannot.
+pub fn read_xlsx(bytes: Vec<u8>, now: f64, day_first: bool) -> Result<Book, str> needs { std.tasks.Tasks } {
+    if bytes.len() > 8 && bytes[0] == 0xd0 && bytes[1] == 0xcf && bytes[2] == 0x11 && bytes[3] == 0xe0 {
+        return .Err("This file has a password, or it is in the old XLS format. Save it as XLSX without a password first.")
+    }
+    let .Some(p) = read_package(bytes) else { return .Err("This is not an XLSX file, or it is damaged.") }
+    let main = linked(p.links(""), "officeDocument") ?? "xl/workbook.xml"
+    let .Some(w) = p.text(main) else { return .Err("This file has no workbook in it.") }
+    if main.ends_with(".bin") { return .Err("Bloodsheet cannot read XLSB files. Save it as XLSX first.") }
+    let links = p.links(main)
+    let b = Book.new()
+    b.now = now
+    b.day_first = day_first
+    b.sheets.clear()
+    let theme = if linked(links, "theme") is .Some(t) { p.text(t) ?? "" } else { "" }
+    if linked(links, "styles") is .Some(t) { read_styles(mut b, p.text(t) ?? "", theme) }
+    let strings: Vec<str> = if linked(links, "sharedStrings") is .Some(t) { read_strings(p.text(t) ?? "") } else { [] }
+    let epoch: f64 = 0.0
+    let places: Vec<Option<u32>> = []
+    let active: u64 = 0
+    let x = Xml {}
+    while x.next(w) {
+        if !(x.kind is .Open) { continue }
+        if x.is(w, "workbookPr") && x.yes(w, "date1904", false) { epoch = 1462.0 }
+        if x.is(w, "workbookView") { active = x.count(w, "activeTab") }
+        if x.is(w, "sheet") {
+            let id = x.attr(w, "r:id") ?? attr_ending(x, w, ":id")
+            let part = ""
+            for l in links { if l.id == id && l.kind == "worksheet" { part = l.target.clone() } }
+            // Sheets that hold only a chart stay in the file but do not show.
+            if part.is_empty() {
+                places.push(.None)
+                continue
+            }
+            let s = b.fresh_sheet(x.attr(w, "name") ?? "Sheet")
+            s.hidden = (x.attr(w, "state") ?? "visible") != "visible"
+            s.part = part
+            s.cells_changed = epoch != 0.0
+            s.look_changed = false
+            s.first_name = s.name.clone()
+            places.push(.Some(s.id))
+            b.sheets.push(s)
+        }
+        if x.is(w, "definedName") {
+            let home: u32 = 0
+            if x.attr_span(w, "localSheetId") is .Some(_) {
+                let i = x.count(w, "localSheetId")
+                home = if i < places.len() { places[i] ?? NO_SHEET } else { NO_SHEET }
+            }
+            let attrs = names_attrs(x, w)
+            let name = x.attr(w, "name") ?? ""
+            b.names.push(Defined { name, src: x.inner(w), sheet: home, attrs })
+        }
+    }
+    if b.sheets.is_empty() { return .Err("This workbook has no sheets that Bloodsheet can show.") }
+    for i in 0..places.len() { if i == active && places[i] is .Some(id) { b.active = b.index(id) ?? 0 } }
+    if b.sheets[b.active].hidden { for i in 0..b.sheets.len() { if !b.sheets[i].hidden { b.active = i; break } } }
+    let scope = b.scope()
+    for i in 0..b.sheets.len() {
+        let .Some(text) = p.text(b.sheets[i].part) else { return .Err("The sheet ${b.sheets[i].name} is damaged.") }
+        let sh = std.mem.replace(mut b.sheets[i], Sheet { id: 0, name: "" })
+        let ok = read_sheet(mut b, mut sh, text, strings, scope, epoch)
+        b.sheets[i] = move sh
+        find_extent(mut b.sheets[i])
+        if !ok { return .Err("The sheet ${b.sheets[i].name} is damaged.") }
+    }
+    b.main_part = main
+    b.file = .Some(move p)
+    b.recalc([], false)
+    .Ok(b)
+}
+
+pub const NO_SHEET: u32 = 0xffff_ffff
+
+/// The value of the first attribute whose name ends like this.
+priv fn attr_ending(x: Xml, s: str, end: str) -> str {
+    let i = x.name_to
+    while i + end.len() < x.to {
+        if starts_at(s, i, end) && s.byte(i + end.len()) == '=' {
+            let from = i + end.len() + 2
+            return cut(s, from, std.text.find_byte_in(s, from, x.to, s.byte(from - 1)))
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The attributes of a name that Bloodsheet only keeps.
+priv fn names_attrs(x: Xml, s: str) -> str {
+    let out = ""
+    for k in ["comment", "customMenu", "description", "help", "statusBar", "hidden", "function", "vbProcedure", "xlm", "functionGroupId", "shortcutKey", "publishToServer", "workbookParameter"] {
+        if x.attr(s, k) is .Some(v) { out.push(" ${k}=\"${escape(v)}\"") }
+    }
+    out
+}

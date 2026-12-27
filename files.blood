@@ -1,0 +1,139 @@
+/// Opens and saves files on the disk.
+namespace bloodsheet
+
+@derive(Copy, Eq)
+pub enum Kind { Xlsx, Csv, Tsv }
+
+/// What a file is by the end of its name.
+pub fn kind_of(path: str) -> Option<Kind> {
+    let p = std.text.ascii_lower_str(path)
+    if p.ends_with(".csv") || p.ends_with(".txt") { return .Some(.Csv) }
+    if p.ends_with(".tsv") || p.ends_with(".tab") { return .Some(.Tsv) }
+    if p.ends_with(".xlsx") || p.ends_with(".xlsm") || p.ends_with(".xltx") || p.ends_with(".xltm") { return .Some(.Xlsx) }
+    .None
+}
+
+pub fn file_name(path: str) -> str { cut(path, part_folder(path).len(), path.len()) }
+
+/// The name of a file without its end.
+pub fn bare_name(path: str) -> str {
+    let n = file_name(path)
+    match try n.rfind(".") { .Ok(i) => if i > 0 { cut(n, 0, i) } else { n }, .Err(_) => n }
+}
+
+/// The time on the clock of this place, as a date in a sheet.
+pub fn now_serial() -> f64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let offset: Option<i64> = try std.sys.Clock.zone_offset(t)
+    (t.ns / 1_000_000 + (offset ?? 0) / 1_000_000).to_f64() / 86_400_000.0 + 25_569.0
+}
+
+priv fn why(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "The file does not exist.", .Denied => "macOS does not let Bloodsheet use this file.", .IsDir => "This is a folder.", .NotDir => "The folder does not exist."
+        .Other { code } => if code == 28 { "The disk is full." } else if code == 30 { "The disk is read-only." } else { "The disk gave error ${code}." }
+        _ => "The disk gave an error."
+    }
+}
+
+/// When a file changed, to see if another app wrote it. 0 if there is none.
+pub fn file_time(path: str) -> i64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(s) => s.modified.ns, .Err(_) => 0 }
+}
+
+/// The largest file, and the largest one that has to be in memory as a whole.
+pub const MAX_FILE: u64 = 20_000_000_000
+pub const MAX_READ: u64 = 1_500_000_000
+
+pub fn open_file(path: str, day_first: bool) -> Result<Book, str> needs { std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } {
+    let size = match try std.sys.Fs.stat(path) { .Ok(s) => s.len, .Err(e) => return .Err(why(e)) }
+    if size > MAX_FILE { return .Err("This file is too large for Bloodsheet.") }
+    let bytes: Vec<u8> = []
+    match map_file(path, size) {
+        .Some(x) => bytes = x
+        .None => {
+            if size > MAX_READ { return .Err("This file is too large for Bloodsheet on this disk.") }
+            match try std.sys.Fs.read(path) { .Ok(x) => bytes = x, .Err(e) => return .Err(why(e)) }
+        }
+    }
+    let now = now_serial()
+    let zipped = bytes.len() > 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3
+    let old = bytes.len() > 4 && bytes[0] == 0xd0 && bytes[1] == 0xcf
+    // What is in the file counts more than its name.
+    if zipped || old || kind_of(path) is .Some(.Xlsx) {
+        if bytes.is_empty() {
+            let b = Book.new()
+            b.now = now
+            b.day_first = day_first
+            return .Ok(b)
+        }
+        return read_xlsx(bytes, now, day_first)
+    }
+    let b = read_csv(move bytes, bare_name(path), kind_of(path) is .Some(.Tsv), day_first)
+    if b.cut_off { return .Err("This file has more rows than Bloodsheet can show.") }
+    b.now = now
+    b.fit_first()
+    .Ok(b)
+}
+
+/// What a save as CSV leaves out, or `None` if the file can hold all of it.
+pub fn Book.csv_loss(b: Book) -> Option<str> {
+    if b.sheets.len() > 1 { return .Some("A CSV file holds only one sheet, without looks and formulas.") }
+    let s = b.sheets[0]
+    for f in s.forms { if f.live { return .Some("A CSV file holds the results of formulas, but not the formulas.") } }
+    let looks = false
+    s.each_row(0, s.rows.len()) { _, row =>
+        // A line that nobody changed has no such looks.
+        if row.plain_line() is .Some(_) { return true }
+        s.scan_row(row, 0, MAX_COLS.to_u64(), false) { _, x =>
+            if x.s == 0 { return true }
+            let st = b.style_of(x.s)
+            if st.bold || st.italic || st.underline || st.strike || st.fill != 0 || st.color != 0 || st.lines != 0 { looks = true }
+            !looks
+        }
+        !looks
+    }
+    if looks || !s.merges.is_empty() { .Some("A CSV file does not hold looks such as bold text and colors.") } else { .None }
+}
+
+/// Writes the book. The file is whole at each moment: the old one or the new one.
+pub fn save_file(mut b: Book, path: str, kind: Kind) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    // Through a link to the file that it points to.
+    let target = match try std.sys.Fs.resolve(path) { .Ok(p) => p, .Err(_) => path.clone() }
+    let mode = match try std.sys.Fs.stat(target) { .Ok(s) => (s.mode & 0o777).to_u32(), .Err(_) => 0o644u32 }
+    if kind is .Xlsx {
+        for s in b.sheets { if s.rows.len() > XLSX_ROWS.to_u64() && s.used().0 > XLSX_ROWS { return .Some("The sheet ${s.name} has more rows than an XLSX file can hold. Save it as CSV.") } }
+        if write_whole(target, b.write_xlsx(), mode) is .Some(e) { return .Some(e) }
+    } else {
+        let o = b.csv ?? Csv {}
+        if kind is .Tsv { o.delimiter = '\t' } else if o.tabs { o.delimiter = ',' }
+        o.tabs = kind is .Tsv
+        b.csv = .Some(o)
+        let f = match try std.sys.AtomicFile.create(target, mode) { .Ok(x) => x, .Err(e) => return .Some(why(e)) }
+        let wrong: Option<str> = .None
+        b.write_csv_to(b.active) { part =>
+            match try f.write_all(part) { .Err(e) => wrong = .Some(why(e)), .Ok(_) => {} }
+            wrong is .None
+        }
+        if wrong is .Some(_) {
+            f.abort()
+            return wrong
+        }
+        match try f.commit() { .Ok(_) => {}, .Err(_) => return .Some("The disk gave an error.") }
+    }
+    // The next save starts from the same first file again, with all changes since.
+    b.saved = b.rev
+    .None
+}
+
+pub fn write_whole(path: str, bytes: std.bytes.Bytes, mode: u32) -> Option<str> needs { std.sys.Fs } {
+    let f = match try std.sys.AtomicFile.create(path, mode) { .Ok(x) => x, .Err(e) => return .Some(why(e)) }
+    match try f.write_all(bytes.view_of()) {
+        .Err(e) => {
+            f.abort()
+            return .Some(why(e))
+        }
+        .Ok(_) => {}
+    }
+    match try f.commit() { .Ok(_) => .None, .Err(_) => .Some("The disk gave an error.") }
+}

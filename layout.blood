@@ -1,0 +1,114 @@
+/// Where rows and columns are: the arithmetic of the grid, without drawing.
+namespace bloodsheet
+
+/// The rows or the columns of a sheet: how far each is from the start.
+pub struct Axis {
+    /// Where each of the first ones ends. Those after them all have the size `each`.
+    pub ends: Vec<f64> = []
+    pub each: f64 = 21.0
+    pub count: u32 = XLSX_ROWS
+}
+
+pub fn Axis.at(a: Axis, i: u32) -> f64 {
+    let n = a.ends.len()
+    if i == 0 { return 0.0 }
+    let k = i.to_u64()
+    if k <= n { return a.ends[k - 1] }
+    (if n == 0 { 0.0 } else { a.ends[n - 1] }) + (k - n).to_f64() * a.each
+}
+
+pub fn Axis.size(a: Axis, i: u32) -> f64 { if i.to_u64() >= a.ends.len() { a.each } else { a.at(i + 1) - a.at(i) } }
+
+/// The one at a distance from the start. One that is hidden is never the answer, unless all are.
+pub fn Axis.find(a: Axis, p: f64) -> u32 {
+    if p <= 0.0 { return a.next(0, 1) ?? 0 }
+    let n = a.ends.len()
+    let end = if n == 0 { 0.0 } else { a.ends[n - 1] }
+    if p >= end { return std.num.min(n + ((p - end) / a.each).to_u64(), a.count.to_u64() - 1).to_u32() }
+    let (lo, hi) = (0u64, n)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.ends[mid] <= p { lo = mid + 1 } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+/// The first one from `i` on that shows, forward or back.
+pub fn Axis.next(a: Axis, i: u32, by: i64) -> Option<u32> {
+    let k = i.to_i64()
+    while k >= 0 && k < a.count.to_i64() {
+        if a.size(k.to_u32()) > 0.0 { return .Some(k.to_u32()) }
+        k += by
+    }
+    .None
+}
+
+/// The rows of a sheet, at a zoom.
+pub fn row_axis(s: Sheet, zoom: f64) -> Axis {
+    let a = Axis { each: std.f64.round(s.row_h.to_f64() * zoom), count: s.limit() }
+    let last: u64 = 0
+    let i = if s.looks.is_empty() { 0 } else { s.rows.len() }
+    while i > last {
+        i -= 1
+        if s.hides(i) || s.row_look(i).h > 0.0 { last = i + 1 }
+    }
+    let y: f64 = 0.0
+    a.ends.reserve(last)
+    for i in 0..last {
+        let h = s.row_look(i).h
+        y += if s.hides(i) { 0.0 } else if h > 0.0 { std.f64.round(h.to_f64() * zoom) } else { a.each }
+        a.ends.push(y)
+    }
+    a
+}
+
+pub fn col_axis(s: Sheet, zoom: f64) -> Axis {
+    let a = Axis { each: std.f64.round(s.col_w.to_f64() * zoom), count: MAX_COLS }
+    let x: f64 = 0.0
+    for c in s.cols {
+        x += if c.hidden { 0.0 } else if c.w > 0.0 { std.f64.round(c.w.to_f64() * zoom) } else { a.each }
+        a.ends.push(x)
+    }
+    a
+}
+
+/// How far to scroll so that a span shows: the least that is needed.
+pub fn scroll_to_show(at: f64, room: f64, from: f64, to: f64) -> f64 {
+    if from < at || to - from > room { return std.num.max(from, 0.0) }
+    if to > at + room { return std.num.max(to - room, 0.0) }
+    at
+}
+
+/// Where Command with an arrow key goes: to the edge of a block of cells, or on to the next one.
+pub fn Sheet.jump(s: Sheet, r: u32, c: u32, dr: i64, dc: i64) -> (u32, u32) needs { std.tasks.Tasks } {
+    if dr != 0 {
+        let up = dr < 0
+        let last = s.limit() - 1
+        if r == (if up { 0 } else { last }) { return (r, c) }
+        let next = (r.to_i64() + dr).to_u64()
+        let end: u64 = if up { 0 } else { s.rows.len() }
+        let inside = s.filled(true, c, r.to_i64()) && s.filled(true, c, next.to_i64())
+        if inside {
+            let e = s.next_row(next, end, up, c, c, .Nothing) ?? return (if up { 0 } else { (end - 1).to_u32() }, c)
+            let at = if up { e + 1 } else { e - 1 }
+            return (at.to_u32(), c)
+        }
+        return ((s.next_row(next, end, up, c, c, .Some) ?? (if up { 0 } else { last.to_u64() })).to_u32(), c)
+    }
+    let cols = s.used().1.to_i64()
+    let from = c.to_i64()
+    let to = from
+    if s.filled(false, r, from) && s.filled(false, r, from + dc) {
+        while s.filled(false, r, to + dc) { to += dc }
+    } else {
+        to += dc
+        while to >= 0 && (dc < 0 || to < cols) && !s.filled(false, r, to) { to += dc }
+        if to < 0 { to = 0 } else if dc > 0 && to >= cols { to = MAX_COLS.to_i64() - 1 }
+    }
+    (r, to.to_u32())
+}
+
+priv fn Sheet.filled(s: Sheet, down: bool, line: u32, i: i64) -> bool {
+    if i < 0 || i >= (if down { MAX_ROWS } else { MAX_COLS }).to_i64() { return false }
+    !(if down { s.value(i.to_u32(), line) } else { s.value(line, i.to_u32()) }).is_empty()
+}

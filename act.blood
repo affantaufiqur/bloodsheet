@@ -1,0 +1,1442 @@
+/// What keys, clicks and menus do.
+namespace bloodsheet
+
+pub const NEW: i64 = 1
+pub const OPEN: i64 = 2
+pub const SAVE: i64 = 3
+pub const SAVE_AS: i64 = 4
+pub const CLOSE: i64 = 5
+pub const REVEAL: i64 = 7
+pub const COPY_SETUP: i64 = 8
+pub const CLEAR_RECENT: i64 = 9
+pub const FIND: i64 = 20
+pub const FIND_NEXT: i64 = 21
+pub const FIND_PREV: i64 = 22
+pub const REPLACE_ONE: i64 = 23
+pub const REPLACE_ALL: i64 = 24
+pub const FIND_DONE: i64 = 25
+pub const BOLD: i64 = 30
+pub const ITALIC: i64 = 31
+pub const UNDERLINE: i64 = 32
+pub const STRIKE: i64 = 33
+pub const WRAP: i64 = 34
+pub const LEFT: i64 = 35
+pub const CENTER: i64 = 36
+pub const RIGHT: i64 = 37
+pub const TOP: i64 = 38
+pub const MIDDLE: i64 = 39
+pub const BOTTOM: i64 = 40
+pub const BIGGER: i64 = 41
+pub const SMALLER: i64 = 42
+pub const CLEAR_LOOK: i64 = 43
+pub const F_AUTO: i64 = 50
+pub const F_NUMBER: i64 = 51
+pub const F_MONEY: i64 = 52
+pub const F_PERCENT: i64 = 53
+pub const F_DATE: i64 = 54
+pub const F_TIME: i64 = 55
+pub const F_BOTH: i64 = 56
+pub const F_SCIENCE: i64 = 57
+pub const F_TEXT: i64 = 58
+pub const MORE_DIGITS: i64 = 59
+pub const LESS_DIGITS: i64 = 60
+pub const F_OTHER: i64 = 61
+pub const F_WHOLE: i64 = 62
+pub const F_LONG_DATE: i64 = 63
+pub const ADD_ROWS: i64 = 70
+pub const ADD_COLS: i64 = 71
+pub const CUT_ROWS: i64 = 72
+pub const CUT_COLS: i64 = 73
+pub const CLEAR: i64 = 74
+pub const MERGE: i64 = 75
+pub const FILL_DOWN: i64 = 76
+pub const FILL_RIGHT: i64 = 77
+pub const SUM: i64 = 78
+pub const PUT_DATE: i64 = 79
+pub const PUT_TIME: i64 = 80
+pub const ADD_ROWS_BELOW: i64 = 81
+pub const ADD_COLS_AFTER: i64 = 82
+pub const SORT_UP: i64 = 90
+pub const SORT_DOWN: i64 = 91
+pub const FILTER: i64 = 92
+pub const FILTER_ALL: i64 = 93
+pub const FILTER_NONE: i64 = 94
+pub const FILTER_SORT_UP: i64 = 95
+pub const FILTER_SORT_DOWN: i64 = 96
+pub const FREEZE_HERE: i64 = 100
+pub const FREEZE_ROW: i64 = 101
+pub const FREEZE_COL: i64 = 102
+pub const UNFREEZE: i64 = 103
+pub const FIT_COLS: i64 = 110
+pub const FIT_ROWS: i64 = 111
+pub const HIDE_ROWS: i64 = 112
+pub const SHOW_ROWS: i64 = 113
+pub const HIDE_COLS: i64 = 114
+pub const SHOW_COLS: i64 = 115
+pub const COL_WIDTH: i64 = 116
+pub const ROW_HEIGHT: i64 = 117
+pub const ZOOM_IN: i64 = 120
+pub const ZOOM_OUT: i64 = 121
+pub const ZOOM_RESET: i64 = 122
+pub const TAB_ADD: i64 = 130
+pub const TAB_NAME: i64 = 131
+pub const TAB_COPY: i64 = 132
+pub const TAB_CUT: i64 = 133
+pub const TAB_HIDE: i64 = 134
+pub const TAB_NEXT: i64 = 135
+pub const TAB_PREV: i64 = 136
+pub const TAB_LEFT: i64 = 137
+pub const TAB_RIGHT: i64 = 138
+pub const PASTE_VALUES: i64 = 140
+pub const PASTE_LOOKS: i64 = 141
+pub const GO_TO: i64 = 142
+pub const PICK_ROW: i64 = 143
+pub const PICK_COL: i64 = 144
+pub const EDIT: i64 = 145
+pub const FIX_REF: i64 = 146
+pub const MENU_FORMATS: i64 = 150
+pub const MENU_COLOR: i64 = 151
+pub const MENU_FILL: i64 = 152
+pub const MENU_BORDERS: i64 = 153
+pub const COLOR_PANEL: i64 = 154
+pub const FILL_PANEL: i64 = 155
+pub const B_ALL: i64 = 160
+pub const B_AROUND: i64 = 161
+pub const B_TOP: i64 = 162
+pub const B_BOTTOM: i64 = 163
+pub const B_NONE: i64 = 164
+/// From here on, one for each color, hidden sheet or value of a filter.
+pub const COLORS: i64 = 200
+pub const FILLS: i64 = 300
+pub const HIDDEN: i64 = 1000
+pub const VALUES: i64 = 10_000
+
+pub const TEXT_COLORS: [(str, u32); 10] = [("Automatic", 0), ("Gray", 0xff7c817c), ("Red", 0xffc4302b), ("Orange", 0xffc2570c), ("Yellow", 0xff9a7b00), ("Green", 0xff23713a), ("Teal", 0xff0f766e), ("Blue", 0xff1f5fbf), ("Purple", 0xff7b3fc4), ("Pink", 0xffb8326f)]
+pub const FILL_COLORS: [(str, u32); 19] = [
+    ("None", 0), ("Gray", 0xffe9ebe9), ("Red", 0xfffbdcd9), ("Orange", 0xfffde3cc), ("Yellow", 0xfffdf1bd), ("Green", 0xffd8efdd), ("Teal", 0xffcfeeea), ("Blue", 0xffd6e6fb), ("Purple", 0xffe6dcf8), ("Pink", 0xfff9d9e6)
+    ("Deep Gray", 0xff6b706b), ("Deep Red", 0xffd9534c), ("Deep Orange", 0xffe58a35), ("Deep Yellow", 0xfff0c52e), ("Deep Green", 0xff3e9b55), ("Deep Teal", 0xff2a9d8f), ("Deep Blue", 0xff3b7ddd), ("Deep Purple", 0xff8a5bd6), ("Deep Pink", 0xffd6568c)
+]
+
+priv const SHIFT: u64 = 0x20000
+priv const CONTROL: u64 = 0x40000
+priv const OPTION: u64 = 0x80000
+priv const COMMAND: u64 = 0x100000
+
+/// Makes room for the numbers of the rows that can be seen.
+priv fn App.widen(mut a: App, i: u64) {
+    let b = a.desk.docs[a.doc(i)].book
+    let last = a.wins[i].row_at(b.sheets[b.active], a.wins[i].h) + 1
+    a.wins[i].side = if last < 10_000 { 44.0 } else if last < 100_000 { 55.0 } else if last < 1_000_000 { 63.0 } else if last < 10_000_000 { 70.0 } else { 86.0 }
+}
+
+/// Brings all that depends on the document or the selection up to date.
+pub fn App.refresh(mut a: App, i: u64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    a.wins[i].measure(a.desk.docs[d].book)
+    let b = a.desk.docs[d].book
+    let si = b.active
+    a.wins[i].limit(b.sheets[si])
+    a.widen(i)
+    let of = "${si}"
+    let cells: u64 = 0
+    for x in a.wins[i].look.areas {
+        of.push(" ${x.name()}")
+        cells += x.count()
+    }
+    if a.wins[i].tally_of.0 != b.rev || a.wins[i].tally_of.1 != of {
+        let text = ""
+        if cells > 1 {
+            let t = b.tally(si, a.wins[i].look.areas)
+            if t.numbers > 1 {
+                text = "Sum ${sum_text(b, t, t.sum)}     Average ${sum_text(b, t, t.sum / t.numbers.to_f64())}     Min ${sum_text(b, t, t.least)}     Max ${sum_text(b, t, t.most)}     Count ${t.cells}"
+            } else if t.cells > 1 { text = "Count ${t.cells}" }
+        }
+        a.wins[i].tally = text
+        a.wins[i].tally_of = (b.rev, of)
+    }
+    if a.wins[i].finding && !a.wins[i].what.is_empty() {
+        let id = b.sheets[si].id
+        if a.wins[i].hits_of.0 != id || a.wins[i].hits_of.1 != b.rev || a.wins[i].hits_of.2 != a.wins[i].what {
+            a.wins[i].hits = b.find_text(si, a.wins[i].what, 10_000)
+            a.wins[i].hits_of = (id, b.rev, a.wins[i].what.clone())
+        }
+    } else { a.wins[i].hits.clear() }
+
+    // The controls
+    let l = a.wins[i].look
+    let st = b.style_of(b.sheets[si].style(l.r, l.c))
+    let name = l.name(b.sheets[si])
+    let code = b.formats[st.format.to_u64()]
+    let kind = if code.is_general() { "Automatic" } else if code.is_text() { "Text" } else if code.is_percent() { "Percent" } else if code.is_date() { "Date" } else if code.code.contains("E+") { "Scientific" } else if code.code.contains("$$") || code.code.contains(a.currency) { "Currency" } else { "Number" }
+    let title = a.desk.docs[d].title.clone()
+    let changed = b.changed()
+    let undo = !b.undo.is_empty()
+    let redo = !b.redo.is_empty()
+    let merged = !b.sheets[si].merged(l.r, l.c).is_cell()
+    let filter = b.sheets[si].filter is .Some(_)
+    let key = "${name}|${st.bold}${st.italic}${st.underline}${st.strike}${st.wrap}${st.align}|${kind}|${title}|${changed}${undo}${redo}${merged}${filter}${a.wins[i].w}"
+    if key != a.wins[i].synced {
+        a.wins[i].synced = key
+        AppKit.set_field_text(a.wins[i].name, ns(name))
+        AppKit.set_title(a.wins[i].window, ns(title))
+        AppKit.set_edited(a.wins[i].window, changed)
+        for x in a.wins[i].buttons {
+            match x.0 {
+                BOLD => AppKit.set_state(x.1, if st.bold { 1 } else { 0 })
+                ITALIC => AppKit.set_state(x.1, if st.italic { 1 } else { 0 })
+                UNDERLINE => AppKit.set_state(x.1, if st.underline { 1 } else { 0 })
+                STRIKE => AppKit.set_state(x.1, if st.strike { 1 } else { 0 })
+                WRAP => AppKit.set_state(x.1, if st.wrap { 1 } else { 0 })
+                LEFT => AppKit.set_state(x.1, if st.align == 1 { 1 } else { 0 })
+                CENTER => AppKit.set_state(x.1, if st.align == 2 { 1 } else { 0 })
+                RIGHT => AppKit.set_state(x.1, if st.align == 3 { 1 } else { 0 })
+                MERGE => AppKit.set_state(x.1, if merged { 1 } else { 0 })
+                FILTER => AppKit.set_state(x.1, if filter { 1 } else { 0 })
+                MENU_FORMATS => AppKit.set_title(x.1, ns("${kind} "))
+                U_UNDO => AppKit.set_enabled(x.1, undo)
+                U_REDO => AppKit.set_enabled(x.1, redo)
+                _ => {}
+            }
+        }
+    }
+    a.redraw(i)
+}
+
+pub const U_UNDO: i64 = 10
+pub const U_REDO: i64 = 11
+
+priv fn sum_text(b: Book, t: Tally, v: f64) -> str {
+    let f = b.formats[t.format.to_u64()]
+    if f.is_date() || f.is_general() || f.is_text() { grouped(v) } else { f.number(v).text }
+}
+
+/// A number with commas between its thousands, to read a long sum with ease.
+priv fn grouped(v: f64) -> str {
+    let t = general(v)
+    if std.f64.abs(v) >= 1e11 && std.f64.abs(v) < 1e15 { return NumFmt.parse("#,##0").number(v).text }
+    if std.f64.abs(v) < 10_000.0 || t.contains("E") { return t }
+    let point = (try t.find(".")).ok() ?? t.len()
+    let whole = NumFmt.parse("#,##0").number(std.f64.trunc(v)).text
+    "${whole}${t[point..]}"
+}
+
+// Moving
+
+/// Goes to a cell and shows it.
+pub fn App.go(mut a: App, i: u64, r: u32, c: u32) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    a.wins[i].measure(a.desk.docs[d].book)
+    a.wins[i].look.go(a.desk.docs[d].book.sheets[si], r, c)
+    a.wins[i].reveal(a.desk.docs[d].book.sheets[si], r, c)
+    a.wins[i].note = ""
+}
+
+/// The cell in use goes one further: by an arrow, or after an entry.
+pub fn App.move_by(mut a: App, i: u64, dr: i64, dc: i64, grow: bool, far: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    a.wins[i].measure(a.desk.docs[d].book)
+    let s = a.desk.docs[d].book.sheets[si]
+    let l = a.wins[i].look
+    let (r, c) = if grow { (l.er, l.ec) } else { (l.r, l.c) }
+    // From the edge of a merged block.
+    let m = s.merged(r, c)
+    if !grow || m.has(l.r, l.c) { if dr > 0 { r = m.r1 }; if dc > 0 { c = m.c1 } }
+    if far { let p = s.jump(r, c, dr, dc); r = p.0; c = p.1 } else {
+        if dr != 0 { r = a.wins[i].rows.next(step(r, dr, s.limit()), dr) ?? r }
+        if dc != 0 { c = a.wins[i].cols.next(step(c, dc, MAX_COLS), dc) ?? c }
+    }
+    if grow { a.wins[i].look.stretch(s, r, c) } else { a.wins[i].look.go(s, r, c) }
+    a.wins[i].reveal(s, r, c)
+    a.wins[i].note = ""
+}
+
+/// After Return or Tab: the next cell, inside of the selection if that has more than one.
+pub fn App.advance(mut a: App, i: u64, dr: i64, dc: i64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    a.wins[i].measure(a.desk.docs[d].book)
+    let s = a.desk.docs[d].book.sheets[si]
+    let l = a.wins[i].look
+    let area = l.now()
+    if l.areas.len() == 1 && l.wide(s) && area.has(l.r, l.c) && area.count() < 10_000_000 {
+        let (r, c) = (l.r.to_i64() + dr, l.c.to_i64() + dc)
+        let (r0, r1, c0, c1) = (area.r0.to_i64(), area.r1.to_i64(), area.c0.to_i64(), area.c1.to_i64())
+        if r > r1 { r = r0; c += 1 }
+        if r < r0 { r = r1; c -= 1 }
+        if c > c1 { c = c0; r = if r >= r1 { r0 } else { r + 1 } }
+        if c < c0 { c = c1; r = if r <= r0 { r1 } else { r - 1 } }
+        a.wins[i].look.r = r.to_u32()
+        a.wins[i].look.c = c.to_u32()
+        a.wins[i].reveal(s, r.to_u32(), c.to_u32())
+        return
+    }
+    let home = l.home
+    if dc != 0 {
+        if home is .None { home = .Some(l.c) }
+        a.move_by(i, 0, dc, false, false)
+    } else {
+        a.move_by(i, dr, 0, false, false)
+        if dr > 0 && home is .Some(c) { a.go(i, a.wins[i].look.r, c) }
+        home = .None
+    }
+    a.wins[i].look.home = home
+}
+
+/// Shows what a step changed.
+priv fn App.show_step(mut a: App, i: u64, at: Option<(u32, Area)>) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    a.wins[i].hiding.clear()
+    a.wins[i].marked = .None
+    let .Some(x) = at else { return }
+    if a.desk.docs[d].book.index(x.0) is .Some(si) { a.desk.docs[d].book.active = si }
+    a.desk.docs[d].book.show_a_sheet()
+    let si = a.desk.docs[d].book.active
+    if a.desk.docs[d].book.sheets[si].id != x.0 { return }
+    a.wins[i].measure(a.desk.docs[d].book)
+    a.wins[i].look.go(a.desk.docs[d].book.sheets[si], x.1.r0, x.1.c0)
+    a.wins[i].look.areas = [x.1]
+    a.wins[i].look.er = x.1.r1
+    a.wins[i].look.ec = x.1.c1
+    a.wins[i].reveal(a.desk.docs[d].book.sheets[si], x.1.r0, x.1.c0)
+}
+
+pub fn App.undo(mut a: App, i: u64, again: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    if a.wins[i].edit is .Some(_) {
+        if AppKit.undo_manager(a.wins[i].editor) is .Some(m) { if again { AppKit.redo(m) } else { AppKit.undo(m) } }
+        a.typed(i)
+        return
+    }
+    let d = a.doc(i)
+    let at = a.desk.docs[d].book.unstep(again)
+    a.show_step(i, at)
+    a.refresh(i)
+}
+
+// Clipboard
+
+pub fn App.copy_cells(mut a: App, i: u64, cut_: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    if a.wins[i].look.areas.len() > 1 {
+        a.wins[i].note = "Copy one area at a time."
+        a.refresh(i)
+        return
+    }
+    let area = a.wins[i].look.now()
+    let clip = a.desk.docs[d].book.clip(si, area)
+    clip.cut = cut_
+    let p = AppKit.pasteboard(AppKit.pasteboard_class())
+    let _ = AppKit.clear(p)
+    let text = ns(clip.text)
+    let _ = AppKit.set_paste(p, text, ns("public.utf8-plain-text"))
+    let _ = AppKit.set_paste(p, text, ns("public.utf8-tab-separated-values-text"))
+    a.clip_mark = AppKit.change_count(p)
+    for w in 0..a.wins.len() { a.wins[w].marked = .None }
+    a.wins[i].marked = .Some((clip.sheet, clip.area))
+    a.clip = .Some(move clip)
+    a.refresh(i)
+}
+
+pub fn App.paste(mut a: App, i: u64, how: Paste) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    let to = a.wins[i].look.now()
+    if !a.wins[i].look.wide(a.desk.docs[d].book.sheets[si]) { to = Area.cell(a.wins[i].look.r, a.wins[i].look.c) }
+    let p = AppKit.pasteboard(AppKit.pasteboard_class())
+    let since = a.desk.docs[d].book.undo.len()
+    let got: Option<Area> = .None
+    let own = AppKit.change_count(p) == a.clip_mark
+    if own && a.clip is .Some(k) {
+        // A sheet of another document can have the same number.
+        let same = false
+        for s in a.desk.docs[d].book.sheets { if s.id == k.sheet && s.name == k.home { same = true } }
+        if a.wins[i].marked is .None { same = false }
+        let clip = Clip { sheet: if same { k.sheet } else { 0 }, area: k.area, puts: copy_puts(k.puts), styles: k.styles.clone(), codes: k.codes.clone(), merges: k.merges.clone(), values: k.values.clone(), text: k.text.clone(), cut: k.cut && same, home: k.home.clone() }
+        got = a.desk.docs[d].book.paste(si, to, clip, how)
+        if clip.cut {
+            a.clip = .None
+            a.wins[i].marked = .None
+        }
+    } else if how is .Looks { a.wins[i].note = "Copy cells in Bloodsheet first." } else if AppKit.paste(p, ns("public.utf8-plain-text")) is .Some(t) {
+        got = a.desk.docs[d].book.paste_text(si, to, read_ns(t))
+    } else { a.wins[i].note = "There is no text on the clipboard." }
+    if got is .Some(area) {
+        a.desk.docs[d].book.fuse(since, "Paste")
+        a.wins[i].measure(a.desk.docs[d].book)
+        let (r, c) = (area.r0, area.c0)
+        a.wins[i].look.go(a.desk.docs[d].book.sheets[si], r, c)
+        a.wins[i].look.areas = [area]
+        a.wins[i].look.er = area.r1
+        a.wins[i].look.ec = area.c1
+        a.wins[i].reveal(a.desk.docs[d].book.sheets[si], r, c)
+    }
+    a.refresh(i)
+}
+
+priv fn copy_puts(list: Vec<Put>) -> Vec<Put> {
+    let out: Vec<Put> = []
+    for p in list { out.push(Put { r: p.r, c: p.c, v: p.v.clone(), src: p.src.clone(), s: p.s, multi: p.multi }) }
+    out
+}
+
+// Finding
+
+pub fn App.find(mut a: App, i: u64, open: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    a.wins[i].finding = open
+    for x in a.wins[i].finders { AppKit.set_hidden(x.0, !open) }
+    if open {
+        let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].find))
+        AppKit.select_text(a.wins[i].find, .None)
+        a.wins[i].what = read_ns(AppKit.field_text(a.wins[i].find))
+    } else { let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].view)) }
+    a.wins[i].synced = ""
+    a.lay_out(i)
+    a.refresh(i)
+}
+
+/// Goes to the next cell with the text, or to the one before. `here` lets the cell in use count.
+pub fn App.find_next(mut a: App, i: u64, by: i64, here: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    a.refresh(i)
+    let n = a.wins[i].hits.len()
+    if n == 0 { return }
+    let now = (a.wins[i].look.r, a.wins[i].look.c)
+    let at = if by > 0 { 0u64 } else { n - 1 }
+    if by > 0 {
+        for k in 0..n { let h = a.wins[i].hits[k]; if h.0 > now.0 || (h.0 == now.0 && (h.1 > now.1 || (here && h.1 == now.1))) { at = k; break } }
+    } else {
+        for back in 0..n { let k = n - 1 - back; let h = a.wins[i].hits[k]; if h.0 < now.0 || (h.0 == now.0 && h.1 < now.1) { at = k; break } }
+    }
+    let h = a.wins[i].hits[at]
+    a.go(i, h.0, h.1)
+    a.refresh(i)
+}
+
+priv fn App.replace(mut a: App, i: u64, all: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let what = read_ns(AppKit.field_text(a.wins[i].find))
+    let by = read_ns(AppKit.field_text(a.wins[i].change))
+    if what.is_empty() { return }
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    if all {
+        let n = a.desk.docs[d].book.replace_text(si, what, by, .None)
+        a.wins[i].note = if n == 1 { "Changed 1 cell" } else { "Changed ${n} cells" }
+        a.refresh(i)
+        return
+    }
+    let _ = a.desk.docs[d].book.replace_text(si, what, by, .Some((a.wins[i].look.r, a.wins[i].look.c)))
+    a.find_next(i, 1, false)
+}
+
+// Commands
+
+/// The rows or columns that a command is for.
+priv fn span(l: Look, rows: bool) -> (u32, u32) {
+    let a = l.now()
+    if rows { (a.r0, a.r1) } else { (a.c0, a.c1) }
+}
+
+/// The cells to sort: those selected, or the block around the cell without its header.
+priv fn App.to_sort(a: App, i: u64) -> Area needs { std.tasks.Tasks } {
+    let b = a.desk.docs[a.doc(i)].book
+    let s = b.sheets[b.active]
+    let l = a.wins[i].look
+    let area = l.now()
+    if s.filter is .Some(f) { if f.has(l.r, l.c) { return Area { r0: f.r0 + 1, ..f } } }
+    if area.rows() == 1 || area.r1 == MAX_ROWS - 1 {
+        area = s.block_at(l.r, l.c)
+        if b.has_header(b.active, area) && area.r0 < area.r1 { area.r0 += 1 }
+        area = s.without_totals(area)
+    }
+    area
+}
+
+priv fn App.sort(mut a: App, i: u64, area: Area, col: u32, falling: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    for m in a.desk.docs[d].book.sheets[si].merges { if m.meets(area) { a.wins[i].note = "Take the merged cells apart to sort."; return } }
+    if area.rows() < 2 { return }
+    a.desk.docs[d].book.sort(si, area, [SortKey { col, falling }], if falling { "Sort Z to A" } else { "Sort A to Z" })
+}
+
+/// Runs a command for a window.
+pub fn App.act(mut a: App, i: u64, tag: i64) needs { Mac, std.Unsafe, std.sys.Clock, std.tasks.Tasks } {
+    let id = a.wins[i].doc
+    // Commands work on cells, so what is typed goes in its cell first.
+    let keeps = tag == FIX_REF || tag == ZOOM_IN || tag == ZOOM_OUT || tag == ZOOM_RESET || tag == EDIT || tag == U_UNDO || tag == U_REDO
+    if !keeps && a.wins[i].edit is .Some(_) { if !a.finish(i) { return } }
+    a.wins[i].note = ""
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    let l = a.wins[i].look
+    let areas = l.areas.clone()
+    let (r, c, now) = (l.r, l.c, l.now())
+    // The menus of the buttons open under them.
+    let point = a.wins[i].mouse
+    for x in a.wins[i].buttons { if x.0 == tag { point = Point { x: AppKit.frame(x.1).x, y: TOOL_H - 2.0 } } }
+    let since = a.desk.docs[d].book.undo.len()
+    match tag {
+        U_UNDO => { a.undo(i, false); return }
+        U_REDO => { a.undo(i, true); return }
+        SAVE => a.jobs.push(.Save { doc: id, then: .Nothing })
+        SAVE_AS => a.jobs.push(.SaveAs { doc: id, then: .Nothing })
+        CLOSE => a.jobs.push(.Close { doc: id })
+        REVEAL => if !a.desk.docs[d].path.is_empty() {
+            let list = fresh(Foundation.array_class())
+            Foundation.add(list, Foundation.file_url(Foundation.url_class(), ns(a.desk.docs[d].path)))
+            AppKit.reveal(AppKit.workspace(AppKit.workspace_class()), list)
+        }
+        FIND => { a.find(i, true); return }
+        FIND_DONE => { a.find(i, false); return }
+        FIND_NEXT | FIND_PREV => {
+            if !a.wins[i].finding { a.find(i, true) }
+            a.find_next(i, if tag == FIND_NEXT { 1 } else { 0 - 1 }, false)
+            return
+        }
+        REPLACE_ONE => a.replace(i, false)
+        REPLACE_ALL => a.replace(i, true)
+        BOLD | ITALIC | UNDERLINE | STRIKE | WRAP => {
+            let st = a.desk.docs[d].book.style_of(a.desk.docs[d].book.sheets[si].style(r, c))
+            let on = !(match tag { BOLD => st.bold, ITALIC => st.italic, UNDERLINE => st.underline, STRIKE => st.strike, _ => st.wrap })
+            a.desk.docs[d].book.restyle(si, areas, "Look") { x => match tag { BOLD => x.bold = on, ITALIC => x.italic = on, UNDERLINE => x.underline = on, STRIKE => x.strike = on, _ => x.wrap = on } }
+            if tag == WRAP { a.fit_rows(i, si, now.r0, std.num.min(now.r1, now.r0 + 5000), false) }
+            a.desk.docs[d].book.fuse(since, "Look")
+        }
+        LEFT | CENTER | RIGHT => {
+            let st = a.desk.docs[d].book.style_of(a.desk.docs[d].book.sheets[si].style(r, c))
+            let to = (tag - LEFT + 1).to_u8()
+            // The same one again goes back to the usual side.
+            if st.align == to { to = 0 }
+            a.desk.docs[d].book.restyle(si, areas, "Alignment") { x => x.align = to }
+        }
+        TOP | MIDDLE | BOTTOM => {
+            let to: u8 = if tag == TOP { 2 } else if tag == MIDDLE { 1 } else { 0 }
+            a.desk.docs[d].book.restyle(si, areas, "Alignment") { x => x.valign = to }
+        }
+        BIGGER | SMALLER => {
+            let usual = a.desk.docs[d].book.font_size
+            let by: i64 = if tag == BIGGER { 2 } else { 0 - 2 }
+            a.desk.docs[d].book.restyle(si, areas, "Text Size") { x =>
+                let n = std.num.min(std.num.max((if x.size == 0 { usual } else { x.size }).to_i64() + by, 8), 288).to_u32()
+                x.size = if n == usual { 0 } else { n }
+            }
+            a.fit_rows(i, si, now.r0, std.num.min(now.r1, now.r0 + 5000), false)
+            a.desk.docs[d].book.fuse(since, "Text Size")
+        }
+        CLEAR_LOOK => a.desk.docs[d].book.restyle(si, areas, "Clear Look") { x => x = Style {} }
+        F_AUTO => a.desk.docs[d].book.set_format(si, areas, "")
+        F_NUMBER => a.desk.docs[d].book.set_format(si, areas, "#,##0.00")
+        F_WHOLE => a.desk.docs[d].book.set_format(si, areas, "#,##0")
+        F_MONEY => a.desk.docs[d].book.set_format(si, areas, "${a.currency}#,##0.00")
+        F_PERCENT => a.desk.docs[d].book.set_format(si, areas, "0%")
+        F_DATE => a.desk.docs[d].book.set_format(si, areas, if a.desk.day_first { "d/m/yyyy" } else { "m/d/yyyy" })
+        F_LONG_DATE => a.desk.docs[d].book.set_format(si, areas, "d mmm yyyy")
+        F_TIME => a.desk.docs[d].book.set_format(si, areas, "h:mm")
+        F_BOTH => a.desk.docs[d].book.set_format(si, areas, "yyyy-mm-dd h:mm")
+        F_SCIENCE => a.desk.docs[d].book.set_format(si, areas, "0.00E+00")
+        F_TEXT => a.desk.docs[d].book.set_format(si, areas, "@")
+        F_OTHER => a.jobs.push(.Ask { doc: id, what: .Format })
+        MORE_DIGITS => a.desk.docs[d].book.more_decimals(si, areas, (r, c), 1)
+        LESS_DIGITS => a.desk.docs[d].book.more_decimals(si, areas, (r, c), 0 - 1)
+        ADD_ROWS | ADD_ROWS_BELOW => {
+            let (from, to) = span(l, true)
+            let at = if tag == ADD_ROWS { from } else { to + 1 }
+            if now.rows() == MAX_ROWS || !a.desk.docs[d].book.insert_rows(si, at, now.rows()) { a.wins[i].note = "There is no room for more rows." } else {
+                a.wins[i].look.r = std.num.max(at, 0)
+                a.wins[i].look.areas = [Area { r0: at, c0: now.c0, r1: at + now.rows() - 1, c1: now.c1 }]
+                a.wins[i].look.ar = at
+                a.wins[i].look.er = at + now.rows() - 1
+            }
+        }
+        ADD_COLS | ADD_COLS_AFTER => {
+            let (from, to) = span(l, false)
+            let at = if tag == ADD_COLS { from } else { to + 1 }
+            if now.cols() == MAX_COLS || !a.desk.docs[d].book.insert_cols(si, at, now.cols()) { a.wins[i].note = "There is no room for more columns." } else {
+                a.wins[i].look.c = at
+                a.wins[i].look.areas = [Area { r0: now.r0, c0: at, r1: now.r1, c1: at + now.cols() - 1 }]
+                a.wins[i].look.ac = at
+                a.wins[i].look.ec = at + now.cols() - 1
+            }
+        }
+        CUT_ROWS => {
+            a.desk.docs[d].book.delete_rows(si, now.r0, now.rows())
+            a.go(i, now.r0, c)
+        }
+        CUT_COLS => {
+            a.desk.docs[d].book.delete_cols(si, now.c0, now.cols())
+            a.go(i, r, now.c0)
+        }
+        CLEAR => a.desk.docs[d].book.clear(si, areas)
+        MERGE => {
+            if now.count() > 1_000_000 { a.wins[i].note = "This is too large to merge." } else {
+                a.desk.docs[d].book.merge(si, now)
+                a.go(i, now.r0, now.c0)
+            }
+        }
+        FILL_DOWN | FILL_RIGHT => {
+            let down = tag == FILL_DOWN
+            let to = now
+            if a.desk.docs[d].book.sheets[si].within(now) is .Some(x) { if to.r1 == MAX_ROWS - 1 { to.r1 = x.r1 }; if to.c1 == MAX_COLS - 1 { to.c1 = x.c1 } }
+            // One cell takes what is above it, or to its left.
+            if down && to.rows() == 1 && to.r0 > 0 { to.r0 -= 1 }
+            if !down && to.cols() == 1 && to.c0 > 0 { to.c0 -= 1 }
+            let from = if down { Area { r1: to.r0, ..to } } else { Area { c1: to.c0, ..to } }
+            // This copies, where dragging the handle goes on with a series.
+            let clip = a.desk.docs[d].book.clip(si, from)
+            let rest = if down { Area { r0: to.r0 + 1, ..to } } else { Area { c0: to.c0 + 1, ..to } }
+            if rest.r0 <= rest.r1 && rest.c0 <= rest.c1 { let _ = a.desk.docs[d].book.paste(si, rest, clip, .All) }
+            a.desk.docs[d].book.fuse(since, "Fill")
+        }
+        SUM => { a.sum(i); return }
+        PUT_DATE | PUT_TIME => {
+            let v = now_serial()
+            let text = if tag == PUT_DATE { NumFmt.parse("yyyy-mm-dd").number(v).text } else { NumFmt.parse("h:mm").number(v).text }
+            let _ = a.desk.docs[d].book.enter(si, [Entry { r, c, text }], if tag == PUT_DATE { "Date" } else { "Time" })
+        }
+        SORT_UP | SORT_DOWN => a.sort(i, a.to_sort(i), c, tag == SORT_DOWN)
+        FILTER => {
+            a.wins[i].hiding.clear()
+            if a.desk.docs[d].book.sheets[si].filter is .Some(_) { a.desk.docs[d].book.set_filter(si, .None) } else {
+                let area = if now.rows() > 1 && now.r1 != MAX_ROWS - 1 { now } else { a.desk.docs[d].book.sheets[si].without_totals(a.desk.docs[d].book.sheets[si].block_at(r, c)) }
+                if area.rows() < 2 { a.wins[i].note = "Select a cell in a table with a header row first." } else { a.desk.docs[d].book.set_filter(si, .Some(area)) }
+            }
+        }
+        FILTER_ALL | FILTER_NONE => {
+            let col = a.filter_col
+            let hide: Vec<str> = if tag == FILTER_NONE { a.values_of(i, col) } else { [] }
+            a.hide_values(i, col, hide)
+        }
+        FILTER_SORT_UP | FILTER_SORT_DOWN => if a.desk.docs[d].book.sheets[si].filter is .Some(f) {
+            let used = a.desk.docs[d].book.sheets[si].used().0
+            a.sort(i, Area { r0: f.r0 + 1, r1: std.num.max(std.num.min(f.r1, std.num.max(used, 1) - 1), f.r0 + 1), ..f }, a.filter_col, tag == FILTER_SORT_DOWN)
+        }
+        FREEZE_HERE => a.desk.docs[d].book.freeze(si, std.num.min(r, 200), std.num.min(c, 50))
+        FREEZE_ROW => a.desk.docs[d].book.freeze(si, 1, a.desk.docs[d].book.sheets[si].freeze_cols)
+        FREEZE_COL => a.desk.docs[d].book.freeze(si, a.desk.docs[d].book.sheets[si].freeze_rows, 1)
+        UNFREEZE => a.desk.docs[d].book.freeze(si, 0, 0)
+        FIT_COLS => {
+            let (from, to) = span(l, false)
+            let used = a.desk.docs[d].book.sheets[si].used().1
+            for col in from..std.num.min(to + 1, std.num.max(used, from + 1)) {
+                let need = a.col_need(i, si, col)
+                a.desk.docs[d].book.set_cols(si, col, col, "Fit Columns") { x, _ => x.w = need.to_f32(); x.hidden = false }
+            }
+            a.desk.docs[d].book.fuse(since, "Fit Columns")
+        }
+        FIT_ROWS => {
+            a.fit_rows(i, si, now.r0, now.r1, false)
+            a.desk.docs[d].book.fuse(since, "Fit Rows")
+        }
+        HIDE_ROWS => {
+            if now.rows() < MAX_ROWS { a.desk.docs[d].book.set_rows(si, now.r0, now.r1, "Hide Rows") { x => x.hidden = true } }
+        }
+        SHOW_ROWS => {
+            let last = std.num.min(now.r1.to_u64() + 1, a.desk.docs[d].book.sheets[si].rows.len()).to_u32()
+            let from = if now.r0 > 0 { now.r0 - 1 } else { 0 }
+            if last > from { a.desk.docs[d].book.set_rows(si, from, last - 1, "Show Rows") { x => x.hidden = false } }
+        }
+        HIDE_COLS => {
+            if now.cols() < MAX_COLS { a.desk.docs[d].book.set_cols(si, now.c0, now.c1, "Hide Columns") { x, _ => x.hidden = true } }
+        }
+        SHOW_COLS => {
+            let last = std.num.min(now.c1.to_u64() + 2, a.desk.docs[d].book.sheets[si].cols.len()).to_u32()
+            let from = if now.c0 > 0 { now.c0 - 1 } else { 0 }
+            if last > from { a.desk.docs[d].book.set_cols(si, from, last - 1, "Show Columns") { x, _ => x.hidden = false } }
+        }
+        COL_WIDTH => a.jobs.push(.Ask { doc: id, what: .Width })
+        ROW_HEIGHT => a.jobs.push(.Ask { doc: id, what: .Height })
+        ZOOM_IN => a.set_zoom(i, a.wins[i].zoom + 0.1)
+        ZOOM_OUT => a.set_zoom(i, a.wins[i].zoom - 0.1)
+        ZOOM_RESET => a.set_zoom(i, 1.0)
+        TAB_ADD => {
+            let name = a.desk.docs[d].book.free_name("Sheet")
+            let _ = a.desk.docs[d].book.add_sheet(name, si + 1)
+            a.desk.docs[d].book.active = si + 1
+        }
+        TAB_NAME => a.jobs.push(.RenameSheet { doc: id })
+        TAB_COPY => {
+            let _ = a.desk.docs[d].book.copy_sheet(si)
+            a.desk.docs[d].book.active = si + 1
+        }
+        TAB_CUT => {
+            if a.shown_sheets(d) < 2 { a.wins[i].note = "A document needs one sheet." } else if a.desk.docs[d].book.sheets[si].used().0 > 0 { a.jobs.push(.DeleteSheet { doc: id }) } else {
+                a.desk.docs[d].book.delete_sheet(si)
+                a.desk.docs[d].book.show_a_sheet()
+            }
+        }
+        TAB_HIDE => {
+            if a.shown_sheets(d) < 2 { a.wins[i].note = "A document needs one sheet that shows." } else {
+                a.desk.docs[d].book.hide_sheet(si, true)
+                a.desk.docs[d].book.show_a_sheet()
+            }
+        }
+        TAB_NEXT | TAB_PREV => {
+            let n = a.desk.docs[d].book.sheets.len()
+            let k = si
+            for _ in 0..n {
+                k = if tag == TAB_NEXT { (k + 1) % n } else { (k + n - 1) % n }
+                if !a.desk.docs[d].book.sheets[k].hidden { break }
+            }
+            a.desk.docs[d].book.active = k
+        }
+        TAB_LEFT => if si > 0 { a.desk.docs[d].book.move_sheet(si, si - 1); a.desk.docs[d].book.active = si - 1 }
+        TAB_RIGHT => if si + 1 < a.desk.docs[d].book.sheets.len() { a.desk.docs[d].book.move_sheet(si, si + 1); a.desk.docs[d].book.active = si + 1 }
+        PASTE_VALUES => { a.paste(i, .Values); return }
+        PASTE_LOOKS => { a.paste(i, .Looks); return }
+        GO_TO => a.jobs.push(.GoTo { doc: id })
+        PICK_ROW => { a.wins[i].look.areas = [Area { r0: now.r0, c0: 0, r1: now.r1, c1: MAX_COLS - 1 }]; a.wins[i].look.ac = 0; a.wins[i].look.ec = MAX_COLS - 1 }
+        PICK_COL => { a.wins[i].look.areas = [Area { r0: 0, c0: now.c0, r1: MAX_ROWS - 1, c1: now.c1 }]; a.wins[i].look.ar = 0; a.wins[i].look.er = MAX_ROWS - 1 }
+        EDIT => { a.begin(i, false, false); return }
+        FIX_REF => { a.fix_ref(i); return }
+        MENU_FORMATS => a.jobs.push(.Menu { doc: id, what: .Formats, at: point })
+        MENU_COLOR => a.jobs.push(.Menu { doc: id, what: .TextColor, at: point })
+        MENU_FILL => a.jobs.push(.Menu { doc: id, what: .Fill, at: point })
+        MENU_BORDERS => a.jobs.push(.Menu { doc: id, what: .Borders, at: point })
+        COLOR_PANEL | FILL_PANEL => {
+            a.picks_fill = tag == FILL_PANEL
+            a.jobs.push(.ColorPanel)
+        }
+        B_ALL => a.desk.docs[d].book.restyle(si, areas, "Borders") { x => x.lines = 15 }
+        B_NONE => a.desk.docs[d].book.restyle(si, areas, "Borders") { x => x.lines = 0 }
+        B_TOP | B_BOTTOM | B_AROUND => {
+            for x in areas {
+                if tag != B_BOTTOM { a.desk.docs[d].book.restyle(si, [Area { r1: x.r0, ..x }], "Borders") { y => y.lines |= 4 } }
+                if tag != B_TOP { a.desk.docs[d].book.restyle(si, [Area { r0: x.r1, ..x }], "Borders") { y => y.lines |= 8 } }
+                if tag == B_AROUND {
+                    a.desk.docs[d].book.restyle(si, [Area { c1: x.c0, ..x }], "Borders") { y => y.lines |= 1 }
+                    a.desk.docs[d].book.restyle(si, [Area { c0: x.c1, ..x }], "Borders") { y => y.lines |= 2 }
+                }
+            }
+            a.desk.docs[d].book.fuse(since, "Borders")
+        }
+        _ => {
+            if tag >= VALUES {
+                let list = a.values_of(i, a.filter_col)
+                let k = (tag - VALUES).to_u64()
+                if k < list.len() { a.toggle_value(i, a.filter_col, list[k]) }
+            } else if tag >= HIDDEN {
+                let k = (tag - HIDDEN).to_u64()
+                if k < a.desk.docs[d].book.sheets.len() {
+                    a.desk.docs[d].book.hide_sheet(k, false)
+                    a.desk.docs[d].book.active = k
+                }
+            } else if tag >= FILLS && tag < FILLS + 19 {
+                let v = FILL_COLORS[(tag - FILLS).to_u64()].1
+                a.desk.docs[d].book.restyle(si, areas, "Fill Color") { x => x.fill = v }
+            } else if tag >= COLORS && tag < COLORS + 10 {
+                let v = TEXT_COLORS[(tag - COLORS).to_u64()].1
+                a.desk.docs[d].book.restyle(si, areas, "Text Color") { x => x.color = v }
+            }
+        }
+    }
+    a.refresh(i)
+}
+
+priv fn App.shown_sheets(a: App, d: u64) -> u64 {
+    let n: u64 = 0
+    for s in a.desk.docs[d].book.sheets { if !s.hidden { n += 1 } }
+    n
+}
+
+pub fn App.set_zoom(mut a: App, i: u64, z: f64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let new = std.f64.min(std.f64.max(std.f64.round(z * 20.0) / 20.0, 0.5), 3.0)
+    let old = a.wins[i].zoom
+    if new == old { return }
+    a.wins[i].zoom = new
+    a.wins[i].look.sx *= new / old
+    a.wins[i].look.sy *= new / old
+    a.refresh(i)
+    a.place(i)
+}
+
+/// Σ: a sum under or beside the selected numbers, or one to finish by hand.
+priv fn App.sum(mut a: App, i: u64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    let area = a.wins[i].look.now()
+    let (r, c) = (a.wins[i].look.r, a.wins[i].look.c)
+    if area.count() > 1 && a.desk.docs[d].book.sheets[si].within(area) is .Some(x) {
+        let items: Vec<Entry> = []
+        // An empty last row or column in the selection takes the sums.
+        if x.rows() > 1 || x.cols() == 1 {
+            let last = x.r1
+            for col in x.c0..x.c1 + 1 {
+                let any = false
+                for q in x.r0..last + 1 { if a.desk.docs[d].book.sheets[si].value(q, col) is .Num(_) { any = true; break } }
+                if any && last + 1 < a.desk.docs[d].book.sheets[si].limit() { items.push(Entry { r: last + 1, c: col, text: "=SUM(${Area { r0: x.r0, c0: col, r1: last, c1: col }.name()})" }) }
+            }
+        } else { items.push(Entry { r: x.r0, c: x.c1 + 1, text: "=SUM(${x.name()})" }) }
+        let taken = false
+        for e in items { if !(a.desk.docs[d].book.sheets[si].value(e.r, e.c) is .Empty) { taken = true } }
+        if !items.is_empty() && !taken {
+            let _ = a.desk.docs[d].book.enter(si, items, "Sum")
+            a.go(i, items[0].r, items[0].c)
+            a.refresh(i)
+            return
+        }
+        a.wins[i].note = if taken { "The cells for the sums are not empty." } else { "There are no numbers to add up." }
+        a.refresh(i)
+        return
+    }
+    let text = a.desk.docs[d].book.sheets[si].sum_for(r, c)
+    a.begin(i, false, true)
+    let ed = a.wins[i].editor
+    AppKit.insert(ed, ns(text), Range { at: 0, len: 0 })
+    AppKit.select(ed, Range { at: text.len() - 1, len: 0 })
+    a.typed(i)
+}
+
+// Filters
+
+/// The values in a column under the filter, as they show, in order.
+pub fn App.values_of(a: App, i: u64, col: u32) -> Vec<str> {
+    let b = a.desk.docs[a.doc(i)].book
+    let s = b.sheets[b.active]
+    let .Some(f) = s.filter else { return [] }
+    let seen: Map<str, bool> = Map.new()
+    let list: Vec<(Value, str)> = []
+    for r in f.r0 + 1..std.num.min(f.r1.to_u64() + 1, s.rows.len()).to_u32() {
+        let t = b.shown_at(b.active, r, col)
+        if seen.contains(t) { continue }
+        seen.put(t.clone(), true)
+        list.push((s.value(r, col), t))
+        if list.len() >= 2000 { break }
+    }
+    list.sort_by { x, y => x.0.compare(y.0) }
+    let out: Vec<str> = []
+    for x in list { out.push(x.1.clone()) }
+    out
+}
+
+/// The values of a column that its filter hides now.
+pub fn App.hidden_values(a: App, i: u64, col: u32) -> Vec<str> {
+    let b = a.desk.docs[a.doc(i)].book
+    let s = b.sheets[b.active]
+    for h in a.wins[i].hiding { if h.0 == s.id && h.1 == col { return h.2.clone() } }
+    // From a file: what only hidden rows have.
+    let .Some(f) = s.filter else { return [] }
+    let shown: Map<str, bool> = Map.new()
+    let gone: Vec<str> = []
+    let last = std.num.min(f.r1.to_u64() + 1, s.rows.len()).to_u32()
+    for r in f.r0 + 1..last { if !s.hides(r.to_u64()) { shown.put(b.shown_at(b.active, r, col), true) } }
+    for r in f.r0 + 1..last {
+        if !s.hides(r.to_u64()) { continue }
+        let t = b.shown_at(b.active, r, col)
+        if !shown.contains(t) {
+            shown.put(t.clone(), true)
+            gone.push(t)
+        }
+    }
+    gone
+}
+
+priv fn App.toggle_value(mut a: App, i: u64, col: u32, v: str) needs { std.tasks.Tasks } {
+    let hide = a.hidden_values(i, col)
+    let n = hide.len()
+    let rest: Vec<str> = []
+    for h in hide { if h != v { rest.push(h.clone()) } }
+    if rest.len() == n { rest.push(v.clone()) }
+    a.hide_values(i, col, rest)
+}
+
+/// Hides the rows that have one of these values, and those that other columns hide.
+priv fn App.hide_values(mut a: App, i: u64, col: u32, move hide: Vec<str>) needs { std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    let id = a.desk.docs[d].book.sheets[si].id
+    let .Some(f) = a.desk.docs[d].book.sheets[si].filter else { return }
+    // Conditions that came with the file count too, once one of them changes.
+    let any = false
+    for h in a.wins[i].hiding { if h.0 == id { any = true } }
+    if !any {
+        for c in f.c0..f.c1 + 1 {
+            if c == col { continue }
+            let was = a.hidden_values(i, c)
+            if !was.is_empty() && was.len() < 200 { a.wins[i].hiding.push((id, c, was)) }
+        }
+    }
+    let list: Vec<(u32, u32, Vec<str>)> = []
+    for h in a.wins[i].hiding { if h.0 != id || h.1 != col { list.push((h.0, h.1, h.2.clone())) } }
+    list.push((id, col, hide))
+    a.wins[i].hiding = list
+    let gone: Map<u32, bool> = Map.new()
+    for h in a.wins[i].hiding {
+        if h.0 != id || h.2.is_empty() { continue }
+        let set: Map<str, bool> = Map.new()
+        for v in h.2 { set.put(v.clone(), true) }
+        for r in f.r0 + 1..std.num.min(f.r1.to_u64() + 1, a.desk.docs[d].book.sheets[si].rows.len()).to_u32() { if set.contains(a.desk.docs[d].book.shown_at(si, r, h.1)) { gone.put(r, true) } }
+    }
+    a.desk.docs[d].book.sheets[si].filter_changed = true
+    a.desk.docs[d].book.show_rows(si) { r => !gone.contains(r) }
+}
+
+// Keys
+
+/// A key in the grid. It answers false if the key is for something else.
+pub fn App.key(mut a: App, i: u64, event: Obj) -> bool needs { Mac, std.Unsafe, std.sys.Clock, std.tasks.Tasks } {
+    let mods = AppKit.mods(event)
+    let shift = mods & SHIFT != 0
+    let far = mods & COMMAND != 0
+    let .Some(k) = AppKit.event_keys(event) else { return false }
+    let text = read_ns(k)
+    let code: u32 = 0
+    for ch in std.text.chars(text) { code = ch + 0; break }
+    let g = a.wins[i].grid()
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    match code {
+        0xf700 => a.move_by(i, 0 - 1, 0, shift, far)
+        0xf701 => a.move_by(i, 1, 0, shift, far)
+        0xf702 => a.move_by(i, 0, 0 - 1, shift, far)
+        0xf703 => a.move_by(i, 0, 1, shift, far)
+        0xf729 | 0xf72b => {
+            // Home and End: the row, or with Command the sheet.
+            let (rows, cols) = a.desk.docs[d].book.sheets[si].used()
+            let l = a.wins[i].look
+            let r = if far { if code == 0xf729 { 0 } else { std.num.max(rows, 1) - 1 } } else if shift { l.er } else { l.r }
+            let c = if code == 0xf729 { 0 } else { std.num.max(cols, 1) - 1 }
+            if shift { a.wins[i].look.stretch(a.desk.docs[d].book.sheets[si], r, c); a.wins[i].reveal(a.desk.docs[d].book.sheets[si], r, c) } else { a.go(i, r, c) }
+        }
+        0xf72c | 0xf72d => {
+            let l = a.wins[i].look
+            let from = if shift { l.er } else { l.r }
+            let y = a.wins[i].rows.at(from)
+            let to = a.wins[i].rows.find(if code == 0xf72c { y - g.h + 21.0 } else { y + g.h - 21.0 })
+            let c = if shift { l.ec } else { l.c }
+            a.wins[i].look.sy += a.wins[i].rows.at(to) - y
+            if shift { a.wins[i].look.stretch(a.desk.docs[d].book.sheets[si], to, c); a.wins[i].reveal(a.desk.docs[d].book.sheets[si], to, c) } else { a.go(i, to, c) }
+        }
+        0xf705 => { a.begin(i, false, false); return true }
+        13 | 3 => {
+            if a.wins[i].look.wide(a.desk.docs[d].book.sheets[si]) || shift { a.advance(i, if shift { 0 - 1 } else { 1 }, 0) } else { a.begin(i, false, false); return true }
+        }
+        9 => a.advance(i, 0, 1)
+        25 => a.advance(i, 0, 0 - 1)
+        27 => {
+            a.wins[i].marked = .None
+            a.wins[i].note = ""
+            if a.wins[i].finding { a.find(i, false) }
+            let l = a.wins[i].look
+            a.wins[i].look.go(a.desk.docs[d].book.sheets[si], l.r, l.c)
+        }
+        127 | 8 | 0xf728 => { a.act(i, CLEAR); return true }
+        ' ' => {
+            if shift { a.act(i, PICK_ROW); return true }
+            if mods & CONTROL != 0 { a.act(i, PICK_COL); return true }
+            return a.type_first(i, event)
+        }
+        _ => {
+            if far || mods & CONTROL != 0 || code < 32 || code >= 0xf700 && code < 0xf8ff { return false }
+            return a.type_first(i, event)
+        }
+    }
+    a.refresh(i)
+    true
+}
+
+/// The first letter goes to the text view as a key, so that input methods work from it on.
+priv fn App.type_first(mut a: App, i: u64, event: Obj) -> bool needs { Mac, std.Unsafe } {
+    a.begin(i, false, true)
+    AppKit.key_down(a.wins[i].editor, event)
+    a.typed(i)
+    true
+}
+
+priv fn App.break_line(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let ed = a.wins[i].editor
+    AppKit.insert(ed, ns("\n"), AppKit.selection(ed))
+    a.typed(i)
+}
+
+/// A command of the text view, such as the one for Return. True if it is done.
+pub fn App.edit_key(mut a: App, i: u64, name: str) -> bool needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let .Some(e) = a.wins[i].edit else { return false }
+    let offers = !e.offers.is_empty()
+    let formula = e.text.starts_with("=")
+    let typed = e.typed && !e.bar && !e.text.contains("\n")
+    let shift = if AppKit.current_event(AppKit.shared_app(AppKit.app_class())) is .Some(v) { AppKit.mods(v) & SHIFT != 0 } else { false }
+    match name {
+        "insertNewline:" => { if a.finish(i) { a.advance(i, if shift { 0 - 1 } else { 1 }, 0) } }
+        "insertNewlineIgnoringFieldEditor:" | "insertLineBreak:" => a.break_line(i)
+        "insertTab:" => { if offers { a.accept(i); return true }; if a.finish(i) { a.advance(i, 0, 1) } }
+        "insertBacktab:" => { if a.finish(i) { a.advance(i, 0, 0 - 1) } }
+        "cancelOperation:" | "complete:" => { if offers { a.no_offers(i); return true }; a.leave(i) }
+        "moveUp:" => {
+            if offers { a.choose(i, 0 - 1); return true }
+            if a.point_by(i, 0 - 1, 0, false) { return true }
+            if !typed { return false }
+            if a.finish(i) { a.move_by(i, 0 - 1, 0, false, false) }
+        }
+        "moveDown:" => {
+            if offers { a.choose(i, 1); return true }
+            if a.point_by(i, 1, 0, false) { return true }
+            if !typed { return false }
+            if a.finish(i) { a.move_by(i, 1, 0, false, false) }
+        }
+        "moveLeft:" => {
+            if a.point_by(i, 0, 0 - 1, false) { return true }
+            if !typed || formula { a.moved_caret(i); return false }
+            if a.finish(i) { a.move_by(i, 0, 0 - 1, false, false) }
+        }
+        "moveRight:" => {
+            if a.point_by(i, 0, 1, false) { return true }
+            if !typed || formula { a.moved_caret(i); return false }
+            if a.finish(i) { a.move_by(i, 0, 1, false, false) }
+        }
+        "noop:" => {
+            // Command-Return, for those whose Option-Return belongs to another app.
+            if AppKit.current_event(AppKit.shared_app(AppKit.app_class())) is .Some(v) {
+                if AppKit.mods(v) & CMD != 0 && AppKit.event_keys(v) is .Some(k) { if read_ns(k) == "\r" { a.break_line(i); return true } }
+            }
+            // F4 has no command of its own.
+            let f4 = false
+            if AppKit.current_event(AppKit.shared_app(AppKit.app_class())) is .Some(v) { if AppKit.event_keys(v) is .Some(k) { f4 = read_ns(k) == "\u{f707}" } }
+            if !f4 { return false }
+            a.fix_ref(i)
+        }
+        "moveUpAndModifySelection:" => return a.point_by(i, 0 - 1, 0, true)
+        "moveDownAndModifySelection:" => return a.point_by(i, 1, 0, true)
+        "moveLeftAndModifySelection:" => return a.point_by(i, 0, 0 - 1, true)
+        "moveRightAndModifySelection:" => return a.point_by(i, 0, 1, true)
+        _ => return false
+    }
+    a.refresh(i)
+    true
+}
+
+/// After the caret moves by itself, the next reference is a new one.
+priv fn App.moved_caret(mut a: App, i: u64) needs { Mac } { a.no_offers(i) }
+
+// The mouse
+
+/// What stands at a place in the window.
+pub enum Spot {
+    None
+    Cell { r: u32, c: u32 }
+    ColHead { c: u32 }
+    RowHead { r: u32 }
+    ColEdge { c: u32 }
+    RowEdge { r: u32 }
+    Corner
+    Handle
+    ThumbY
+    ThumbX
+    FilterAt { c: u32 }
+    Bar
+    TabAt { i: u64 }
+    Plus
+    Offer { i: u64 }
+}
+
+pub fn Win.spot(w: Win, b: Book, x: f64, y: f64) -> Spot {
+    let s = b.sheets[b.active]
+    let g = w.grid()
+    if w.edit is .Some(e) && !e.offers.is_empty() {
+        let q = w.help_place(s, e)
+        if x >= q.x && x < q.x + 360.0 && y >= q.y + 4.0 {
+            let n = ((y - q.y - 4.0) / 22.0).to_u64()
+            if n < e.offers.len() { return .Offer { i: n } }
+        }
+    }
+    if y >= w.h - TABS_H {
+        for t in w.tabs { if x >= t.1 && x < t.1 + t.2 { return .TabAt { i: t.0 } } }
+        return if x >= w.plus && x < w.plus + 28.0 { .Plus } else { .None }
+    }
+    if y < TOOL_H { return .None }
+    if y < TOOL_H + BAR_H { return if x > NAME_W + 28.0 { .Bar } else { .None } }
+    if y < w.top() { return .None }
+    if y < g.y {
+        if x < g.x { return .Corner }
+        let c = w.col_at(s, x)
+        let left = w.x_of(s, c)
+        if x > left + w.cols.size(c) - 4.0 { return .ColEdge { c } }
+        // The edge of a hidden column is the edge of the next one.
+        if x < left + 4.0 && c > 0 { return .ColEdge { c: c - 1 } }
+        return .ColHead { c }
+    }
+    if x < g.x {
+        let r = w.row_at(s, y)
+        let top = w.y_of(s, r)
+        if y > top + w.rows.size(r) - 3.0 { return .RowEdge { r } }
+        if y < top + 3.0 && r > 0 { return .RowEdge { r: r - 1 } }
+        return .RowHead { r }
+    }
+    let (down, along) = w.thumbs(s)
+    if down is .Some(t) { if t.grown(3.0).has(x, y) { return .ThumbY } }
+    if along is .Some(t) { if t.grown(3.0).has(x, y) { return .ThumbX } }
+    let r = w.row_at(s, y)
+    let c = w.col_at(s, x)
+    if s.filter is .Some(f) { if f.r0 == r && c >= f.c0 && c <= f.c1 && filter_button(w, s, r, c).has(x, y) { return .FilterAt { c } } }
+    if w.edit is .None && w.look.areas.len() == 1 {
+        let q = w.box_of(s, w.look.now())
+        if x >= q.x + q.w - 7.0 && x < q.x + q.w + 4.0 && y >= q.y + q.h - 7.0 && y < q.y + q.h + 4.0 { return .Handle }
+    }
+    .Cell { r, c }
+}
+
+pub fn App.press(mut a: App, i: u64, p: Point, clicks: i64, mods: u64) needs { Mac, std.Unsafe, std.sys.Clock, std.tasks.Tasks } {
+    let d = a.doc(i)
+    a.wins[i].measure(a.desk.docs[d].book)
+    a.wins[i].mouse = p
+    let spot = a.wins[i].spot(a.desk.docs[d].book, p.x, p.y)
+    let si = a.desk.docs[d].book.active
+    let shift = mods & SHIFT != 0
+    let more = mods & COMMAND != 0
+    if spot is .Offer { i: n } {
+        a.choose(i, n.to_i64() - (if a.wins[i].edit is .Some(e) { e.offer.to_i64() } else { 0 }))
+        a.accept(i)
+        return
+    }
+    if spot is .Bar {
+        a.begin(i, true, false)
+        return
+    }
+    // In a formula, cells and sheets that are clicked become references.
+    if a.points(i) {
+        match spot {
+            .Cell { r, c } => {
+                let grown: Option<Area> = .None
+                if a.wins[i].edit is .Some(e) { if shift && e.point is .Some(_) { grown = .Some(e.point_area) } }
+                if grown is .Some(x) { a.point(i, Area.of(x.r0, x.c0, r, c), false) } else {
+                    a.wins[i].look.ar = r
+                    a.wins[i].look.ac = c
+                    a.point(i, Area.cell(r, c), false)
+                }
+                a.wins[i].drag = .Point
+                return
+            }
+            .ColHead { c } => { a.point(i, Area { r0: 0, c0: c, r1: MAX_ROWS - 1, c1: c }, false); return }
+            .RowHead { r } => { a.point(i, Area { r0: r, c0: 0, r1: r, c1: MAX_COLS - 1 }, false); return }
+            .TabAt { i: t } => {
+                a.desk.docs[d].book.active = t
+                a.refresh(i)
+                a.place(i)
+                return
+            }
+            _ => {}
+        }
+    }
+    let scrolls = spot is .ThumbX | .ThumbY
+    if !scrolls && a.wins[i].edit is .Some(_) { if !a.finish(i) { return } }
+    if !scrolls { let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].view)) }
+    a.wins[i].note = ""
+    let s = a.desk.docs[d].book.sheets[si]
+    match spot {
+        .Cell { r, c } => {
+            if clicks >= 2 && !shift && !more {
+                a.begin(i, false, false)
+                return
+            }
+            a.wins[i].look.home = .None
+            if shift { a.wins[i].look.stretch(s, r, c) } else if more {
+                a.wins[i].look.areas.push(s.merged(r, c))
+                a.wins[i].look.r = r
+                a.wins[i].look.c = c
+                a.wins[i].look.ar = r
+                a.wins[i].look.ac = c
+                a.wins[i].look.er = r
+                a.wins[i].look.ec = c
+            } else { a.wins[i].look.go(s, r, c) }
+            a.wins[i].drag = .Cells
+        }
+        .ColHead { c } => {
+            if shift { a.wins[i].look.stretch(s, MAX_ROWS - 1, c) } else {
+                let x = Area { r0: 0, c0: c, r1: MAX_ROWS - 1, c1: c }
+                if more { a.wins[i].look.areas.push(x) } else { a.wins[i].look.areas = [x] }
+                a.wins[i].look.r = a.wins[i].row_at(s, a.wins[i].grid().y + a.wins[i].frozen(s).1 + 1.0)
+                if a.wins[i].look.sy < 1.0 { a.wins[i].look.r = 0 }
+                a.wins[i].look.c = c
+                a.wins[i].look.ar = 0
+                a.wins[i].look.ac = c
+                a.wins[i].look.er = MAX_ROWS - 1
+                a.wins[i].look.ec = c
+            }
+            a.wins[i].drag = .Cols
+        }
+        .RowHead { r } => {
+            if shift { a.wins[i].look.stretch(s, r, MAX_COLS - 1) } else {
+                let x = Area { r0: r, c0: 0, r1: r, c1: MAX_COLS - 1 }
+                if more { a.wins[i].look.areas.push(x) } else { a.wins[i].look.areas = [x] }
+                a.wins[i].look.r = r
+                a.wins[i].look.c = if a.wins[i].look.sx < 1.0 { 0 } else { a.wins[i].col_at(s, a.wins[i].grid().x + a.wins[i].frozen(s).0 + 1.0) }
+                a.wins[i].look.ar = r
+                a.wins[i].look.ac = 0
+                a.wins[i].look.er = r
+                a.wins[i].look.ec = MAX_COLS - 1
+            }
+            a.wins[i].drag = .Rows
+        }
+        .ColEdge { c } => {
+            if clicks >= 2 {
+                let since = a.desk.docs[d].book.undo.len()
+                let (from, to) = a.cols_with(i, c)
+                for x in from..to + 1 {
+                    let need = a.col_need(i, si, x)
+                    a.desk.docs[d].book.set_cols(si, x, x, "Fit Columns") { y, _ => y.w = need.to_f32(); y.hidden = false }
+                }
+                a.desk.docs[d].book.fuse(since, "Fit Columns")
+            } else { a.wins[i].drag = .Wide { c, at: p.x, was: a.wins[i].cols.size(c), now: a.wins[i].cols.size(c) } }
+        }
+        .RowEdge { r } => {
+            if clicks >= 2 { a.fit_rows(i, si, r, r, false) } else { a.wins[i].drag = .High { r, at: p.y, was: a.wins[i].rows.size(r), now: a.wins[i].rows.size(r) } }
+        }
+        .Corner => {
+            a.wins[i].look.areas = [Area { r0: 0, c0: 0, r1: MAX_ROWS - 1, c1: MAX_COLS - 1 }]
+            a.wins[i].look.ar = 0
+            a.wins[i].look.ac = 0
+            a.wins[i].look.er = MAX_ROWS - 1
+            a.wins[i].look.ec = MAX_COLS - 1
+        }
+        .Handle => {
+            let from = a.wins[i].look.now()
+            if clicks >= 2 { a.fill_to_end(i) } else { a.wins[i].drag = .Fill { from, to: from } }
+        }
+        .ThumbY => a.wins[i].drag = .BarY { at: p.y, was: a.wins[i].look.sy }
+        .ThumbX => a.wins[i].drag = .BarX { at: p.x, was: a.wins[i].look.sx }
+        .FilterAt { c } => {
+            a.filter_col = c
+            a.jobs.push(.Menu { doc: a.wins[i].doc, what: .Filter { col: c }, at: Point { x: p.x - 8.0, y: p.y + 10.0 } })
+        }
+        .TabAt { i: t } => {
+            if clicks >= 2 { a.jobs.push(.RenameSheet { doc: a.wins[i].doc }) } else {
+                a.desk.docs[d].book.active = t
+                a.wins[i].drag = .Tab { from: t, x: p.x, to: t, moved: false }
+            }
+        }
+        .Plus => { a.act(i, TAB_ADD); return }
+        _ => {}
+    }
+    a.refresh(i)
+}
+
+priv fn size_of_step(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+
+/// A column, or all selected ones if it is among them.
+priv fn App.cols_with(a: App, i: u64, c: u32) -> (u32, u32) {
+    let b = a.desk.docs[a.doc(i)].book
+    for x in a.wins[i].look.areas { if x.r0 == 0 && x.r1 == MAX_ROWS - 1 && c >= x.c0 && c <= x.c1 { return (x.c0, std.num.min(x.c1, std.num.max(b.sheets[b.active].used().1, c + 1) - 1)) } }
+    (c, c)
+}
+
+/// A double click on the handle fills down as far as the column beside goes.
+priv fn App.fill_to_end(mut a: App, i: u64) needs { std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    let from = a.wins[i].look.now()
+    let s = a.desk.docs[d].book.sheets[si]
+    let end = from.r1
+    for side in 0..2 {
+        if side == 0 && from.c0 == 0 { continue }
+        let c = if side == 0 { from.c0 - 1 } else { from.c1 + 1 }
+        let r = from.r1
+        r = (s.next_row(r.to_u64() + 1, s.rows.len(), false, c, c, .Nothing) ?? std.num.max(s.rows.len(), r.to_u64() + 1)).to_u32() - 1
+        if r > from.r1 {
+            end = r
+            break
+        }
+    }
+    if end == from.r1 { return }
+    let to = Area { r1: end, ..from }
+    a.desk.docs[d].book.fill(si, from, to)
+    a.wins[i].look.areas = [to]
+    a.wins[i].look.er = end
+}
+
+pub fn App.drag(mut a: App, i: u64, p: Point) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    a.wins[i].mouse = p
+    let si = a.desk.docs[d].book.active
+    let g = a.wins[i].grid()
+    let s = a.desk.docs[d].book.sheets[si]
+    let (fx, fy) = a.wins[i].frozen(s)
+    // Beyond the edge the sheet scrolls along.
+    let (cells, rows, cols) = match a.wins[i].drag { .Cells | .Point | .Fill { .. } => (true, true, true), .Rows => (true, true, false), .Cols => (true, false, true), _ => (false, false, false) }
+    if cells {
+        if rows && p.y > g.y + g.h { a.wins[i].look.sy += std.f64.min(p.y - g.y - g.h, 60.0) }
+        if rows && p.y < g.y + fy && a.wins[i].look.sy > 0.0 && p.y < g.y { a.wins[i].look.sy -= std.f64.min(g.y - p.y, 60.0) }
+        if cols && p.x > g.x + g.w { a.wins[i].look.sx += std.f64.min(p.x - g.x - g.w, 60.0) }
+        if cols && p.x < g.x && a.wins[i].look.sx > 0.0 { a.wins[i].look.sx -= std.f64.min(g.x - p.x, 60.0) }
+        a.wins[i].limit(s)
+        let _ = fx
+    }
+    let x = std.f64.min(std.f64.max(p.x, g.x), g.x + g.w - 1.0)
+    let y = std.f64.min(std.f64.max(p.y, g.y), g.y + g.h - 1.0)
+    let (r, c) = (a.wins[i].row_at(s, y), a.wins[i].col_at(s, x))
+    match a.wins[i].drag {
+        .Cells => a.wins[i].look.stretch(s, r, c)
+        .Rows => a.wins[i].look.stretch(s, r, MAX_COLS - 1)
+        .Cols => a.wins[i].look.stretch(s, MAX_ROWS - 1, c)
+        .Point => {
+            let l = a.wins[i].look
+            let area = Area.of(l.ar, l.ac, r, c)
+            let same = if a.wins[i].edit is .Some(e) { e.point_area == area } else { true }
+            if !same { a.point(i, area, false) }
+        }
+        .Fill { from, .. } => {
+            // Down or along, whichever is further.
+            let down = if r > from.r1 { (r - from.r1).to_i64() } else if r < from.r0 { r.to_i64() - from.r0.to_i64() } else { 0 }
+            let along = if c > from.c1 { (c - from.c1).to_i64() } else if c < from.c0 { c.to_i64() - from.c0.to_i64() } else { 0 }
+            let to = from
+            if size_of_step(down) >= size_of_step(along) { if down > 0 { to.r1 = r } else if down < 0 { to.r0 = r } } else if along > 0 { to.c1 = c } else { to.c0 = c }
+            a.wins[i].drag = .Fill { from, to }
+        }
+        .Wide { c: col, at, was, .. } => a.wins[i].drag = .Wide { c: col, at, was, now: std.f64.max(was + p.x - at, 0.0) }
+        .High { r: row, at, was, .. } => a.wins[i].drag = .High { r: row, at, was, now: std.f64.max(was + p.y - at, 0.0) }
+        .BarY { at, was } => {
+            let (rh, all) = (g.h - fy, std.f64.max(a.wins[i].rows.at(a.wins[i].used.0) - fy + 60.0, was + g.h - fy))
+            let len = std.f64.max(rh * rh / all, 32.0)
+            a.wins[i].look.sy = std.f64.min(was + (p.y - at) * (all - rh) / std.f64.max(rh - len - 14.0, 1.0), all - rh)
+        }
+        .BarX { at, was } => {
+            let (rw, all) = (g.w - fx, std.f64.max(a.wins[i].cols.at(a.wins[i].used.1) - fx + 60.0, was + g.w - fx))
+            let len = std.f64.max(rw * rw / all, 32.0)
+            a.wins[i].look.sx = std.f64.min(was + (p.x - at) * (all - rw) / std.f64.max(rw - len - 14.0, 1.0), all - rw)
+        }
+        .Tab { from, x: x0, to, moved } => {
+            let new = to
+            for t in a.wins[i].tabs { if p.x >= t.1 && p.x < t.1 + t.2 + 2.0 { new = t.0 } }
+            a.wins[i].drag = .Tab { from, x: x0, to: new, moved: moved || std.f64.abs(p.x - x0) > 6.0 }
+        }
+        .None => return
+    }
+    a.refresh(i)
+    a.place(i)
+}
+
+pub fn App.release(mut a: App, i: u64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    let was = std.mem.replace(mut a.wins[i].drag, Drag.None)
+    match was {
+        .Fill { from, to } => if to != from {
+            a.desk.docs[d].book.fill(si, from, to)
+            a.wins[i].look.areas = [to]
+            a.wins[i].look.ar = to.r0
+            a.wins[i].look.ac = to.c0
+            a.wins[i].look.er = to.r1
+            a.wins[i].look.ec = to.c1
+        }
+        .Wide { c, was: old, now, .. } => if now != old {
+            let (from, to) = a.cols_with(i, c)
+            // Narrower than the edge is wide: this hides the column.
+            let w = if now < 5.0 { 0.0 } else { std.f64.max(now / a.wins[i].zoom, 8.0) }
+            a.desk.docs[d].book.set_cols(si, from, to, "Column Width") { x, _ => if w == 0.0 { x.hidden = true } else { x.hidden = false; x.w = w.to_f32() } }
+        }
+        .High { r, was: old, now, .. } => if now != old {
+            let (from, to) = (r, r)
+            for x in a.wins[i].look.areas { if x.c0 == 0 && x.c1 == MAX_COLS - 1 && r >= x.r0 && r <= x.r1 && x.rows() < 100_000 { from = x.r0; to = x.r1 } }
+            let h = if now < 4.0 { 0.0 } else { std.f64.max(now / a.wins[i].zoom, 6.0) }
+            a.desk.docs[d].book.set_rows(si, from, to, "Row Height") { x => if h == 0.0 { x.hidden = true } else { x.hidden = false; x.h = h.to_f32() } }
+        }
+        .Tab { from, to, moved, .. } => if moved && from != to {
+            a.desk.docs[d].book.move_sheet(from, to)
+            a.desk.docs[d].book.active = to
+        }
+        _ => {}
+    }
+    a.refresh(i)
+}
+
+/// A click with the other button: a menu for what is there.
+pub fn App.press_other(mut a: App, i: u64, p: Point) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    a.wins[i].measure(a.desk.docs[d].book)
+    a.wins[i].mouse = p
+    if a.wins[i].edit is .Some(_) { if !a.finish(i) { return } }
+    let si = a.desk.docs[d].book.active
+    let spot = a.wins[i].spot(a.desk.docs[d].book, p.x, p.y)
+    let s = a.desk.docs[d].book.sheets[si]
+    let what: MenuKind = .Cells
+    match spot {
+        .Cell { r, c } => {
+            let inside = false
+            for x in a.wins[i].look.areas { if x.has(r, c) { inside = true } }
+            if !inside { a.wins[i].look.go(s, r, c) }
+        }
+        .ColHead { c } | .ColEdge { c } => {
+            what = .Cols
+            let inside = false
+            for x in a.wins[i].look.areas { if x.r0 == 0 && x.r1 == MAX_ROWS - 1 && c >= x.c0 && c <= x.c1 { inside = true } }
+            if !inside {
+                a.wins[i].look.go(s, 0, c)
+                a.wins[i].look.areas = [Area { r0: 0, c0: c, r1: MAX_ROWS - 1, c1: c }]
+                a.wins[i].look.er = MAX_ROWS - 1
+            }
+        }
+        .RowHead { r } | .RowEdge { r } => {
+            what = .Rows
+            let inside = false
+            for x in a.wins[i].look.areas { if x.c0 == 0 && x.c1 == MAX_COLS - 1 && r >= x.r0 && r <= x.r1 { inside = true } }
+            if !inside {
+                a.wins[i].look.go(s, r, 0)
+                a.wins[i].look.areas = [Area { r0: r, c0: 0, r1: r, c1: MAX_COLS - 1 }]
+                a.wins[i].look.ec = MAX_COLS - 1
+            }
+        }
+        .TabAt { i: t } => {
+            a.desk.docs[d].book.active = t
+            what = .Tab
+        }
+        _ => return
+    }
+    a.jobs.push(.Menu { doc: a.wins[i].doc, what, at: p })
+    a.refresh(i)
+}
+
+/// Whether a drag is outside of the grid, where the sheet goes on to scroll.
+pub fn App.beyond(a: App, i: u64) -> bool {
+    let g = a.wins[i].grid()
+    let p = a.wins[i].mouse
+    match a.wins[i].drag {
+        .Cells | .Point | .Fill { .. } => p.x < g.x || p.y < g.y || p.x > g.x + g.w || p.y > g.y + g.h
+        .Rows => p.y < g.y || p.y > g.y + g.h
+        .Cols => p.x < g.x || p.x > g.x + g.w
+        _ => false
+    }
+}
+
+pub fn App.scroll(mut a: App, i: u64, dx: f64, dy: f64) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let (x, y) = (a.wins[i].look.sx, a.wins[i].look.sy)
+    a.wins[i].look.sx = x - dx
+    a.wins[i].look.sy = y - dy
+    a.wins[i].limit(a.desk.docs[d].book.sheets[a.desk.docs[d].book.active])
+    if a.wins[i].look.sx == x && a.wins[i].look.sy == y { return }
+    a.widen(i)
+    if a.wins[i].edit is .Some(_) { a.place(i) }
+    a.redraw(i)
+}
+
+/// The pointer shows what a press would do.
+pub fn App.hover(mut a: App, i: u64, p: Point) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let was = a.wins[i].over_thumb
+    a.wins[i].mouse = p
+    a.wins[i].measure(a.desk.docs[d].book)
+    let spot = a.wins[i].spot(a.desk.docs[d].book, p.x, p.y)
+    let k = AppKit.cursor_class()
+    let over = spot is .ThumbX | .ThumbY
+    // The text view has a pointer of its own.
+    if !AppKit.hidden(a.wins[i].editor) && AppKit.frame(a.wins[i].editor).has(p.x, p.y) { return }
+    AppKit.use(match spot {
+        .ColEdge { .. } => AppKit.resize_wide(k)
+        .RowEdge { .. } => AppKit.resize_high(k)
+        .Handle => AppKit.cross(k)
+        .Bar => AppKit.beam(k)
+        _ => AppKit.arrow(k)
+    })
+    if over != was {
+        a.wins[i].over_thumb = over
+        a.redraw(i)
+    }
+}
+
+pub fn App.select_all(mut a: App, i: u64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    a.wins[i].look.areas = [Area { r0: 0, c0: 0, r1: MAX_ROWS - 1, c1: MAX_COLS - 1 }]
+    a.wins[i].look.ar = 0
+    a.wins[i].look.ac = 0
+    a.wins[i].look.er = MAX_ROWS - 1
+    a.wins[i].look.ec = MAX_COLS - 1
+    a.refresh(i)
+}

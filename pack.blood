@@ -1,0 +1,152 @@
+/// ZIP files, as the container of XLSX files.
+namespace bloodsheet
+
+/// A part of the package. `data` is as the file stores it, so that what nobody changes stays the same.
+pub struct Part { pub name: str, pub deflated: bool, pub crc: u32, pub size: u64, pub data: std.bytes.Bytes }
+
+pub struct Package { pub parts: Vec<Part> = [] }
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { b[i].to_u64() + b[i + 1].to_u64() * 256 }
+priv fn u32_at(b: [u8], i: u64) -> u64 { u16_at(b, i) + u16_at(b, i + 2) * 65_536 }
+priv fn u64_at(b: [u8], i: u64) -> u64 { u32_at(b, i) + u32_at(b, i + 4) * 4_294_967_296 }
+
+pub const MAX_PART: u64 = 2_000_000_000
+
+pub fn read_package(bytes: Vec<u8>) -> Option<Package> {
+    let b = bytes.view_of()
+    let n = b.len
+    if n < 22 { return .None }
+    // The end of the list of files is within the last bytes.
+    let e = n - 22
+    let limit = if n > 66_000 { n - 66_000 } else { 0 }
+    while u32_at(b, e) != 0x06054b50 {
+        if e <= limit { return .None }
+        e -= 1
+    }
+    let count = u16_at(b, e + 10)
+    let at = u32_at(b, e + 16)
+    if (at == 0xffff_ffff || count == 0xffff) && e >= 20 && u32_at(b, e - 20) == 0x07064b50 {
+        let z = u64_at(b, e - 12)
+        if z + 56 > n || u32_at(b, z) != 0x06064b50 { return .None }
+        count = u64_at(b, z + 32)
+        at = u64_at(b, z + 48)
+    }
+    let p = Package {}
+    for _ in 0..count {
+        if at + 46 > n || u32_at(b, at) != 0x02014b50 { return .None }
+        let method = u16_at(b, at + 10)
+        let packed = u32_at(b, at + 20)
+        let size = u32_at(b, at + 24)
+        let name_len = u16_at(b, at + 28)
+        let extra_len = u16_at(b, at + 30)
+        let local = u32_at(b, at + 42)
+        let next = at + 46 + name_len + extra_len + u16_at(b, at + 32)
+        if next > n || u16_at(b, at + 8) % 2 == 1 || (method != 0 && method != 8) { return .None }
+        // Large files have their sizes in an extra field.
+        let x = at + 46 + name_len
+        let x_end = x + extra_len
+        while x + 4 <= x_end {
+            let len = u16_at(b, x + 2)
+            if u16_at(b, x) == 1 && x + 4 + len <= x_end {
+                let k = x + 4
+                if size == 0xffff_ffff && k + 8 <= x_end { size = u64_at(b, k); k += 8 }
+                if packed == 0xffff_ffff && k + 8 <= x_end { packed = u64_at(b, k); k += 8 }
+                if local == 0xffff_ffff && k + 8 <= x_end { local = u64_at(b, k) }
+            }
+            x += 4 + len
+        }
+        if local + 30 > n || u32_at(b, local) != 0x04034b50 { return .None }
+        let from = local + 30 + u16_at(b, local + 26) + u16_at(b, local + 28)
+        if from + packed > n || size > MAX_PART { return .None }
+        let name = std.text.from_utf8_lossy(bytes.view_range(at + 46, at + 46 + name_len))
+        let data = std.bytes.Bytes.with_capacity(packed)
+        data.push_bytes(bytes.view_range(from, from + packed))
+        if !name.ends_with("/") { p.parts.push(Part { name: name.replace("\\", "/"), deflated: method == 8, crc: u32_at(b, at + 16).to_u32(), size, data: move data }) }
+        at = next
+    }
+    .Some(p)
+}
+
+/// The place of a part. Names do not depend on case.
+pub fn Package.find(p: Package, name: str) -> Option<u64> {
+    let want: str = if name.starts_with("/") { cut(name, 1, name.len()) } else { name.clone() }
+    for i in 0..p.parts.len() { if std.text.eq_ignore_ascii_case(p.parts[i].name, want) { return .Some(i) } }
+    .None
+}
+
+pub fn Package.text(p: Package, name: str) -> Option<str> {
+    let .Some(i) = p.find(name) else { return .None }
+    let x = p.parts[i]
+    if x.size == 0 { return .Some("") }
+    if !x.deflated { return (try std.text.from_utf8_slice(x.data.view_of())).ok() }
+    let .Ok(raw) = try std.compress.deflate.inflate(x.data.view_of(), std.compress.deflate.Options { max_out: x.size, max_blocks: std.u64.MAX, size_hint: x.size }) else { return .None }
+    let .Ok(s) = try std.text.from_utf8(raw) else { return .None }
+    // Some writers put a mark first.
+    .Some(if s.starts_with("\u{feff}") { cut(s, 3, s.len()) } else { s })
+}
+
+pub fn Package.put(mut p: Package, name: str, text: str) {
+    let part = pack_part(name, text)
+    if p.find(name) is .Some(i) {
+        part.name = p.parts[i].name.clone()
+        p.parts[i] = move part
+    } else { p.parts.push(move part) }
+}
+
+priv fn pack_part(name: str, text: str) -> Part {
+    let n = text.len()
+    Part { name: name.clone(), deflated: true, crc: std.hash.crc32(text), size: n, data: std.bytes.Bytes.from_vec(std.compress.deflate.deflate_level(text, if n > 4_000_000 { 1 } else { 6 })) }
+}
+
+pub fn Package.drop(mut p: Package, name: str) { if p.find(name) is .Some(i) { let _ = p.parts.try_remove(i) } }
+
+pub fn Package.write(p: Package) -> std.bytes.Bytes {
+    let all: u64 = 0
+    for x in p.parts { all += x.data.len() + 200 }
+    let out = std.bytes.Bytes.with_capacity(all)
+    let places: Vec<u64> = []
+    for x in p.parts {
+        places.push(out.len())
+        out.push_u32_le(0x04034b50)
+        push_fields(mut out, x)
+        out.push_u16_le(x.name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_str(x.name)
+        out.push_bytes(x.data.view_of())
+    }
+    let start = out.len()
+    for i in 0..p.parts.len() {
+        let x = p.parts[i]
+        out.push_u32_le(0x02014b50)
+        out.push_u16_le(20)
+        push_fields(mut out, x)
+        out.push_u16_le(x.name.len().to_u16())
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(places[i].to_u32())
+        out.push_str(x.name)
+    }
+    let end = out.len()
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(p.parts.len().to_u16())
+    out.push_u16_le(p.parts.len().to_u16())
+    out.push_u32_le((end - start).to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0)
+    out
+}
+
+priv fn push_fields(mut out: std.bytes.Bytes, x: Part) {
+    out.push_u16_le(20)
+    // Names are in UTF-8.
+    out.push_u16_le(0x0800)
+    out.push_u16_le(if x.deflated { 8 } else { 0 })
+    out.push_u16_le(0)
+    // The first of January 1980, as Excel writes.
+    out.push_u16_le(33)
+    out.push_u32_le(x.crc)
+    out.push_u32_le(x.data.len().to_u32())
+    out.push_u32_le(x.size.to_u32())
+}

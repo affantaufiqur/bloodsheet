@@ -1,0 +1,467 @@
+/// The macOS functions that Bloodsheet calls, and small helpers for Objective-C objects.
+namespace bloodsheet
+
+/// An Objective-C or Core Foundation object, never nil. What may be nil is an `Option<Obj>`.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Obj { priv raw: u64 }
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Point { pub x: f64, pub y: f64 }
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// `NSRange` and `CFRange`.
+@derive(Copy, Eq)
+@repr(C)
+pub struct Range { pub at: u64, pub len: u64 }
+
+/// `CGAffineTransform`.
+@derive(Copy)
+@repr(C)
+pub struct Matrix { pub a: f64, pub b: f64, pub c: f64, pub d: f64, pub x: f64, pub y: f64 }
+
+/// The address of the one `App`, in the form that macOS hands back to callbacks.
+@derive(Copy)
+@repr(transparent)
+pub struct Ref { pub raw: u64 }
+
+pub extern service Runtime {
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn class_new(parent: Obj, name: std.ffi.CStr, extra: u64) -> Obj = "objc_allocateClassPair"
+    fn class_register(cls: Obj) = "objc_registerClassPair"
+    fn class_ivar(cls: Obj, name: std.ffi.CStr, size: u64, align: u8, types: std.ffi.CStr) -> bool = "class_addIvar"
+    fn ivar_set(o: Obj, name: std.ffi.CStr, v: Ref) -> u64 = "object_setInstanceVariable"
+    fn ivar_get(o: Obj, name: std.ffi.CStr, mut v: Ref) -> u64 = "object_getInstanceVariable"
+    fn add_call(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_ask(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_yes(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_draw(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_number(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_two(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Option<Obj>) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_key(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn add_key_in(cls: Obj, sel: Obj, imp: std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj) -> bool>, types: std.ffi.CStr) -> bool = "class_addMethod"
+    fn sel(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    fn sel_name(s: Obj) -> std.ffi.CStr = "sel_getName"
+}
+
+pub extern service Foundation {
+    @objc_class("NSObject") fn object_class() -> Obj
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("NSNumber") fn number_class() -> Obj
+    @objc_class("NSURL") fn url_class() -> Obj
+    @objc_class("NSUserDefaults") fn defaults_class() -> Obj
+    @objc_class("NSMutableArray") fn array_class() -> Obj
+    @objc_class("NSMutableDictionary") fn dict_class() -> Obj
+    @objc_class("NSNotificationCenter") fn center_class() -> Obj
+    @objc_class("NSAttributedString") fn rich_class() -> Obj
+    @objc_class("NSLocale") fn locale_class() -> Obj
+    @objc_class("NSDateFormatter") fn date_format_class() -> Obj
+    @objc_class("NSFileHandle") fn file_class() -> Obj
+    @objc_class("NSData") fn data_class() -> Obj
+    @objc_class("NSProcessInfo") fn process_class() -> Obj
+
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("new") fn new(cls: Obj) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("autorelease") fn autorelease(o: Obj) -> Obj
+    @objc("performSelector:withObject:afterDelay:inModes:") fn perform(o: Obj, sel: Obj, arg: Option<Obj>, delay: f64, modes: Obj)
+
+    @objc("initWithBytes:length:encoding:") fn string_init(o: Obj, @ptr bytes: [u8], len: u64, enc: u64) -> Obj
+    @objc("respondsToSelector:") fn knows(o: Obj, sel: Obj) -> bool
+    @objc("isEqual:") fn same(a: Obj, b: Obj) -> bool
+    @objc("lengthOfBytesUsingEncoding:") fn byte_count(s: Obj, enc: u64) -> u64
+    @objc("UTF8String") fn utf8(s: Obj) -> std.ffi.Ptr<u8>
+    @objc("numberWithBool:") fn number_bool(cls: Obj, v: bool) -> Obj
+    @objc("numberWithDouble:") fn number_double(cls: Obj, v: f64) -> Obj
+    @objc("integerValue") fn integer(n: Obj) -> i64
+    @objc("count") fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+    @objc("addObject:") fn add(a: Obj, o: Obj)
+    @objc("objectForKey:") fn get(d: Obj, key: Obj) -> Option<Obj>
+    @objc("setObject:forKey:") fn put(d: Obj, value: Obj, key: Obj)
+    @objc("fileURLWithPath:") fn file_url(cls: Obj, path: Obj) -> Obj
+    @objc("path") fn url_path(u: Obj) -> Option<Obj>
+    @objc("initWithString:attributes:") fn rich_init(o: Obj, s: Obj, attrs: Obj) -> Obj
+
+    @objc("standardUserDefaults") fn defaults(cls: Obj) -> Obj
+    @objc("integerForKey:") fn defaults_int(d: Obj, key: Obj) -> i64
+    @objc("setInteger:forKey:") fn defaults_set_int(d: Obj, v: i64, key: Obj)
+
+    @objc("defaultCenter") fn default_center(cls: Obj) -> Obj
+    @objc("addObserver:selector:name:object:") fn observe(c: Obj, who: Obj, sel: Obj, name: Obj, from_obj: Option<Obj>)
+    @objc("removeObserver:name:object:") fn unobserve(c: Obj, who: Obj, name: Obj, from_obj: Option<Obj>)
+    @objc("object") fn note_object(n: Obj) -> Option<Obj>
+    @objc("userInfo") fn note_info(n: Obj) -> Option<Obj>
+
+    @objc("currentLocale") fn locale(cls: Obj) -> Obj
+    @objc("dateFormatFromTemplate:options:locale:") fn date_order(cls: Obj, template: Obj, options: u64, locale: Obj) -> Option<Obj>
+
+    @objc("initWithFileDescriptor:closeOnDealloc:") fn file_init(o: Obj, fd: i32, close: bool) -> Obj
+    @objc("acceptConnectionInBackgroundAndNotifyForModes:") fn accept(f: Obj, modes: Obj)
+    @objc("readToEndOfFileInBackgroundAndNotifyForModes:") fn read_all(f: Obj, modes: Obj)
+    @objc("writeData:error:") fn file_write(f: Obj, data: Obj, err: Option<Obj>) -> bool
+    @objc("closeFile") fn file_close(f: Obj)
+    @objc("dataWithBytes:length:") fn data(cls: Obj, @ptr bytes: [u8], len: u64) -> Obj
+    @objc("initWithData:encoding:") fn string_of_data(o: Obj, data: Obj, enc: u64) -> Option<Obj>
+}
+
+pub extern service AppKit {
+    @objc_class("NSApplication") fn app_class() -> Obj
+    @objc_class("NSMenu") fn menu_class() -> Obj
+    @objc_class("NSMenuItem") fn menu_item_class() -> Obj
+    @objc_class("NSImage") fn image_class() -> Obj
+    @objc_class("NSImageSymbolConfiguration") fn symbol_class() -> Obj
+    @objc_class("NSWindow") fn window_class() -> Obj
+    @objc_class("NSView") fn view_class() -> Obj
+    @objc_class("NSColor") fn color_class() -> Obj
+    @objc_class("NSColorSpace") fn space_class() -> Obj
+    @objc_class("NSFont") fn font_class() -> Obj
+    @objc_class("NSFontManager") fn font_manager_class() -> Obj
+    @objc_class("NSButton") fn button_class() -> Obj
+    @objc_class("NSTextField") fn field_class() -> Obj
+    @objc_class("NSTextView") fn text_view_class() -> Obj
+    @objc_class("NSCursor") fn cursor_class() -> Obj
+    @objc_class("NSGraphicsContext") fn context_class() -> Obj
+    @objc_class("NSPasteboard") fn pasteboard_class() -> Obj
+    @objc_class("NSOpenPanel") fn open_panel_class() -> Obj
+    @objc_class("NSSavePanel") fn save_panel_class() -> Obj
+    @objc_class("NSAlert") fn alert_class() -> Obj
+    @objc_class("NSAppearance") fn appearance_class() -> Obj
+    @objc_class("NSTrackingArea") fn tracking_class() -> Obj
+    @objc_class("NSDocumentController") fn recent_class() -> Obj
+    @objc_class("NSColorPanel") fn color_panel_class() -> Obj
+    @objc_class("NSBezierPath") fn path_class() -> Obj
+    @objc_class("NSWorkspace") fn workspace_class() -> Obj
+
+    // App
+    @objc("sharedApplication") fn shared_app(cls: Obj) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @objc("setDelegate:") fn set_delegate(o: Obj, d: Option<Obj>)
+    @objc("run") fn run(app: Obj)
+    @objc("terminate:") fn terminate(app: Obj, sender: Option<Obj>)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, v: bool)
+    @objc("setMainMenu:") fn set_main_menu(app: Obj, m: Obj)
+    @objc("setWindowsMenu:") fn set_windows_menu(app: Obj, m: Obj)
+    @objc("setHelpMenu:") fn set_help_menu(app: Obj, m: Obj)
+    @objc("setServicesMenu:") fn set_services_menu(app: Obj, m: Obj)
+    @objc("currentEvent") fn current_event(app: Obj) -> Option<Obj>
+    @objc("sharedWorkspace") fn workspace(cls: Obj) -> Obj
+    @objc("activateFileViewerSelectingURLs:") fn reveal(w: Obj, urls: Obj)
+
+    // Menus
+    @objc("initWithTitle:") fn menu_init(m: Obj, title: Obj) -> Obj
+    @objc("removeAllItems") fn menu_clear(m: Obj)
+    @objc("addItem:") fn menu_add(m: Obj, item: Obj)
+    @objc("separatorItem") fn separator(cls: Obj) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn item_init(o: Obj, title: Obj, action: Option<Obj>, key: Obj) -> Obj
+    @objc("setKeyEquivalentModifierMask:") fn set_mods(o: Obj, mods: u64)
+    @objc("setSubmenu:") fn set_submenu(o: Obj, m: Obj)
+    @objc("setTarget:") fn set_target(o: Obj, t: Option<Obj>)
+    @objc("setAction:") fn set_action(o: Obj, sel: Option<Obj>)
+    @objc("setTag:") fn set_tag(o: Obj, tag: i64)
+    @objc("tag") fn tag(o: Obj) -> i64
+    @objc("setState:") fn set_state(o: Obj, state: i64)
+    @objc("setImage:") fn set_image(o: Obj, image: Option<Obj>)
+    @objc("setRepresentedObject:") fn set_thing(o: Obj, v: Obj)
+    @objc("representedObject") fn thing(o: Obj) -> Option<Obj>
+    @objc("setAutoenablesItems:") fn set_auto_enable(m: Obj, v: bool)
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(m: Obj, item: Option<Obj>, move p: Point, view: Obj) -> bool
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(cls: Obj, name: Obj, desc: Obj) -> Option<Obj>
+    @objc("configurationWithPaletteColors:") fn palette(cls: Obj, colors: Obj) -> Obj
+    @objc("configurationWithPointSize:weight:") fn symbol_size(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("imageWithSymbolConfiguration:") fn configured(image: Obj, conf: Obj) -> Option<Obj>
+    @objc("sharedDocumentController") fn recent(cls: Obj) -> Obj
+    @objc("noteNewRecentDocumentURL:") fn note_recent(c: Obj, url: Obj)
+    @objc("recentDocumentURLs") fn recent_urls(c: Obj) -> Obj
+    @objc("clearRecentDocuments:") fn clear_recent(c: Obj, sender: Option<Obj>)
+
+    // Windows
+    @objc("initWithContentRect:styleMask:backing:defer:") fn window_init(o: Obj, move r: Rect, style: u64, backing: u64, later: bool) -> Obj
+    @objc("setTitle:") fn set_title(o: Obj, title: Obj)
+    @objc("setSubtitle:") fn set_subtitle(o: Obj, title: Obj)
+    @objc("setRepresentedURL:") fn set_url(w: Obj, url: Option<Obj>)
+    @objc("setDocumentEdited:") fn set_edited(w: Obj, v: bool)
+    @objc("setReleasedWhenClosed:") fn set_release_on_close(w: Obj, v: bool)
+    @objc("setContentView:") fn set_content(w: Obj, v: Obj)
+    @objc("setMinSize:") fn set_min_size(w: Obj, move s: Point)
+    @objc("setRestorable:") fn set_restores(w: Obj, v: bool)
+    @objc("setTabbingMode:") fn set_tabbing(w: Obj, mode: i64)
+    @objc("setTabbingIdentifier:") fn set_tab_group(w: Obj, id: Obj)
+    @objc("setTitlebarAppearsTransparent:") fn set_clear_title(w: Obj, v: bool)
+    @objc("setTitlebarSeparatorStyle:") fn set_title_line(w: Obj, v: i64)
+    @objc("addTabbedWindow:ordered:") fn add_tab(w: Obj, other: Obj, place: i64)
+    @objc("setFrameAutosaveName:") fn set_autosave(w: Obj, name: Obj) -> bool
+    @objc("setFrameUsingName:") fn use_saved_frame(w: Obj, name: Obj) -> bool
+    @objc("saveFrameUsingName:") fn save_frame(w: Obj, name: Obj)
+    @objc("cascadeTopLeftFromPoint:") fn cascade(w: Obj, move p: Point) -> Point
+    @objc("center") fn center(w: Obj)
+    @objc("makeKeyAndOrderFront:") fn show(w: Obj, sender: Option<Obj>)
+    @objc("orderBack:") fn show_behind(w: Obj, sender: Option<Obj>)
+    @objc("isVisible") fn visible(w: Obj) -> bool
+    @objc("isKeyWindow") fn is_key(w: Obj) -> bool
+    @objc("close") fn close(w: Obj)
+    @objc("performClose:") fn perform_close(w: Obj, sender: Option<Obj>)
+    @objc("makeFirstResponder:") fn focus(w: Obj, v: Option<Obj>) -> bool
+    @objc("setInitialFirstResponder:") fn set_first(w: Obj, v: Obj)
+    @objc("firstResponder") fn focused(w: Obj) -> Option<Obj>
+    @objc("setAcceptsMouseMovedEvents:") fn set_mouse_moved(w: Obj, v: bool)
+    @objc("miniaturize:") fn miniaturize(w: Obj, sender: Option<Obj>)
+    @objc("setPostsFrameChangedNotifications:") fn set_tells_frame(v: Obj, on: bool)
+    @objc("isMainWindow") fn is_main(w: Obj) -> bool
+    @objc("isActive") fn is_active(app: Obj) -> bool
+    @objc("orderFront:") fn show_front(w: Obj, sender: Option<Obj>)
+    @objc("currencySymbol") fn currency(l: Obj) -> Option<Obj>
+    @objc("isMiniaturized") fn miniaturized(w: Obj) -> bool
+    @objc("deminiaturize:") fn deminiaturize(w: Obj, sender: Option<Obj>)
+
+    // Views
+    @objc("initWithFrame:") fn view_init(o: Obj, move r: Rect) -> Obj
+    @objc("bounds") fn bounds(v: Obj) -> Rect
+    @objc("frame") fn frame(v: Obj) -> Rect
+    @objc("setFrame:") fn set_view_frame(v: Obj, move r: Rect)
+    @objc("addSubview:") fn add_view(v: Obj, sub: Obj)
+    @objc("setHidden:") fn set_hidden(v: Obj, on: bool)
+    @objc("isHidden") fn hidden(v: Obj) -> bool
+    @objc("setNeedsDisplay:") fn redraw(v: Obj, on: bool)
+    @objc("window") fn window(v: Obj) -> Option<Obj>
+    @objc("convertPoint:fromView:") fn point_from(v: Obj, move p: Point, from_view: Option<Obj>) -> Point
+    @objc("setToolTip:") fn set_tip(v: Obj, s: Obj)
+    @objc("registerForDraggedTypes:") fn accept_drops(v: Obj, types: Obj)
+    @objc("draggingPasteboard") fn dragged(info: Obj) -> Obj
+    @objc("initWithRect:options:owner:userInfo:") fn tracking_init(o: Obj, move r: Rect, options: u64, owner: Obj, info: Option<Obj>) -> Obj
+    @objc("addTrackingArea:") fn track(v: Obj, area: Obj)
+    @objc("setAccessibilityLabel:") fn set_label(v: Obj, s: Obj)
+    @objc("setWantsLayer:") fn set_wants_layer(v: Obj, on: bool)
+    @objc("keyDown:") fn key_down(v: Obj, event: Obj)
+    @objc("dataWithPDFInsideRect:") fn pdf(v: Obj, move r: Rect) -> Obj
+
+    // Controls
+    @objc("setBezelStyle:") fn set_bezel(b: Obj, style: u64)
+    @objc("setShowsBorderOnlyWhileMouseInside:") fn set_quiet(b: Obj, v: bool)
+    @objc("setButtonType:") fn set_button_type(b: Obj, t: u64)
+    @objc("setImageHugsTitle:") fn set_image_near(b: Obj, on: bool)
+    @objc("setImagePosition:") fn set_image_place(b: Obj, at: u64)
+    @objc("setEnabled:") fn set_enabled(b: Obj, v: bool)
+    @objc("setRefusesFirstResponder:") fn set_no_focus(b: Obj, v: bool)
+    @objc("setFont:") fn set_font(o: Obj, f: Obj)
+    @objc("stringValue") fn field_text(f: Obj) -> Obj
+    @objc("setStringValue:") fn set_field_text(f: Obj, s: Obj)
+    @objc("setPlaceholderString:") fn set_placeholder(f: Obj, s: Obj)
+    @objc("setBezeled:") fn set_bezeled(f: Obj, v: bool)
+    @objc("setBordered:") fn set_bordered(f: Obj, v: bool)
+    @objc("setDrawsBackground:") fn set_draws(f: Obj, v: bool)
+    @objc("setAlignment:") fn set_alignment(f: Obj, v: i64)
+    @objc("setFocusRingType:") fn set_ring(f: Obj, v: u64)
+    @objc("setUsesSingleLineMode:") fn set_single(f: Obj, v: bool)
+    @objc("cell") fn cell(f: Obj) -> Obj
+    @objc("setScrollable:") fn set_scrollable(c: Obj, v: bool)
+    @objc("selectText:") fn select_text(f: Obj, sender: Option<Obj>)
+    @objc("currentEditor") fn field_editor(f: Obj) -> Option<Obj>
+
+    // The text view of cells
+    @objc("string") fn text(v: Obj) -> Obj
+    @objc("setString:") fn set_text(v: Obj, s: Obj)
+    @objc("selectedRange") fn selection(v: Obj) -> Range
+    @objc("setSelectedRange:") fn select(v: Obj, move r: Range)
+    @objc("hasMarkedText") fn composing(v: Obj) -> bool
+    @objc("insertText:replacementRange:") fn insert(v: Obj, s: Obj, move r: Range)
+    @objc("setRichText:") fn set_rich(v: Obj, on: bool)
+    @objc("setAllowsUndo:") fn set_undoes(v: Obj, on: bool)
+    @objc("undoManager") fn undo_manager(v: Obj) -> Option<Obj>
+    @objc("undo") fn undo(m: Obj)
+    @objc("redo") fn redo(m: Obj)
+    @objc("removeAllActions") fn forget_undo(m: Obj)
+    @objc("setAutomaticQuoteSubstitutionEnabled:") fn set_quotes(v: Obj, on: bool)
+    @objc("setAutomaticDashSubstitutionEnabled:") fn set_dashes(v: Obj, on: bool)
+    @objc("setAutomaticTextReplacementEnabled:") fn set_replacement(v: Obj, on: bool)
+    @objc("setAutomaticSpellingCorrectionEnabled:") fn set_correction(v: Obj, on: bool)
+    @objc("setAutomaticDataDetectionEnabled:") fn set_detection(v: Obj, on: bool)
+    @objc("setAutomaticLinkDetectionEnabled:") fn set_links(v: Obj, on: bool)
+    @objc("setContinuousSpellCheckingEnabled:") fn set_spelling(v: Obj, on: bool)
+    @objc("setAutomaticTextCompletionEnabled:") fn set_completion(v: Obj, on: bool)
+    @objc("setInlinePredictionType:") fn set_prediction(v: Obj, t: i64)
+    @objc("setTextColor:") fn set_text_color(v: Obj, c: Obj)
+    @objc("setBackgroundColor:") fn set_background(v: Obj, c: Obj)
+    @objc("setInsertionPointColor:") fn set_caret(v: Obj, c: Obj)
+    @objc("setTextContainerInset:") fn set_inset(v: Obj, move s: Point)
+    @objc("textContainer") fn container(v: Obj) -> Obj
+    @objc("setLineFragmentPadding:") fn set_padding(c: Obj, v: f64)
+    @objc("setVerticallyResizable:") fn set_grows(v: Obj, on: bool)
+    @objc("scrollRangeToVisible:") fn show_range(v: Obj, move r: Range)
+
+    // Events
+    @objc("locationInWindow") fn event_point(e: Obj) -> Point
+    @objc("clickCount") fn clicks(e: Obj) -> i64
+    @objc("modifierFlags") fn mods(e: Obj) -> u64
+    @objc("scrollingDeltaX") fn delta_x(e: Obj) -> f64
+    @objc("scrollingDeltaY") fn delta_y(e: Obj) -> f64
+    @objc("hasPreciseScrollingDeltas") fn precise(e: Obj) -> bool
+    @objc("magnification") fn magnification(e: Obj) -> f64
+    @objc("charactersIgnoringModifiers") fn event_keys(e: Obj) -> Option<Obj>
+    @objc("characters") fn event_text(e: Obj) -> Option<Obj>
+    @objc("arrowCursor") fn arrow(cls: Obj) -> Obj
+    @objc("resizeLeftRightCursor") fn resize_wide(cls: Obj) -> Obj
+    @objc("resizeUpDownCursor") fn resize_high(cls: Obj) -> Obj
+    @objc("crosshairCursor") fn cross(cls: Obj) -> Obj
+    @objc("IBeamCursor") fn beam(cls: Obj) -> Obj
+    @objc("set") fn use(c: Obj)
+
+    // Colors and fonts
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn rgb(cls: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj
+    @objc("clearColor") fn clear_color(cls: Obj) -> Obj
+    @objc("sRGBColorSpace") fn srgb(cls: Obj) -> Obj
+    @objc("colorUsingColorSpace:") fn in_space(c: Obj, space: Obj) -> Option<Obj>
+    @objc("redComponent") fn red(c: Obj) -> f64
+    @objc("greenComponent") fn green(c: Obj) -> f64
+    @objc("blueComponent") fn blue(c: Obj) -> f64
+    @objc("sharedColorPanel") fn color_panel(cls: Obj) -> Obj
+    @objc("color") fn panel_color(p: Obj) -> Obj
+    @objc("setContinuous:") fn set_continuous(p: Obj, v: bool)
+    @objc("orderFront:") fn order_front(p: Obj, sender: Option<Obj>)
+    @objc("monospacedDigitSystemFontOfSize:weight:") fn digits(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("systemFontOfSize:weight:") fn system_font(cls: Obj, size: f64, weight: f64) -> Obj
+    @objc("sharedFontManager") fn font_manager(cls: Obj) -> Obj
+    @objc("convertFont:toHaveTrait:") fn with_trait(m: Obj, f: Obj, t: u64) -> Obj
+    @objc("ascender") fn ascent(f: Obj) -> f64
+    @objc("descender") fn descent(f: Obj) -> f64
+    @objc("currentDrawingAppearance") fn drawing_appearance(cls: Obj) -> Obj
+    @objc("effectiveAppearance") fn appearance(v: Obj) -> Obj
+    @objc("name") fn name(o: Obj) -> Obj
+    @objc("setAppearance:") fn set_appearance(o: Obj, a: Option<Obj>)
+    @objc("appearanceNamed:") fn appearance_named(cls: Obj, name: Obj) -> Option<Obj>
+
+    // Drawing
+    @objc("currentContext") fn context(cls: Obj) -> Option<Obj>
+    @objc("CGContext") fn cg(c: Obj) -> Obj
+    @objc("drawInRect:") fn draw_in(image: Obj, move r: Rect)
+
+    // Clipboard
+    @objc("generalPasteboard") fn pasteboard(cls: Obj) -> Obj
+    @objc("clearContents") fn clear(p: Obj) -> i64
+    @objc("changeCount") fn change_count(p: Obj) -> i64
+    @objc("setString:forType:") fn set_paste(p: Obj, s: Obj, t: Obj) -> bool
+    @objc("stringForType:") fn paste(p: Obj, t: Obj) -> Option<Obj>
+    @objc("readObjectsForClasses:options:") fn paste_things(p: Obj, classes: Obj, options: Option<Obj>) -> Option<Obj>
+
+    // Dialogs
+    @objc("openPanel") fn open_panel(cls: Obj) -> Obj
+    @objc("savePanel") fn save_panel(cls: Obj) -> Obj
+    @objc("setAllowsMultipleSelection:") fn set_many(p: Obj, v: bool)
+    @objc("setAllowedFileTypes:") fn set_types(p: Obj, types: Obj)
+    @objc("setNameFieldStringValue:") fn set_file_name(p: Obj, s: Obj)
+    @objc("setDirectoryURL:") fn set_folder(p: Obj, u: Obj)
+    @objc("setExtensionHidden:") fn set_hide_ending(p: Obj, v: bool)
+    @objc("setCanSelectHiddenExtension:") fn set_can_hide(p: Obj, v: bool)
+    @objc("setMessage:") fn set_message(p: Obj, s: Obj)
+    @objc("runModal") fn run_modal(p: Obj) -> i64
+    @objc("URLs") fn panel_urls(p: Obj) -> Obj
+    @objc("URL") fn panel_url(p: Obj) -> Option<Obj>
+    @objc("setMessageText:") fn set_question(a: Obj, s: Obj)
+    @objc("setInformativeText:") fn set_details(a: Obj, s: Obj)
+    @objc("addButtonWithTitle:") fn add_button(a: Obj, s: Obj) -> Obj
+    @objc("setAccessoryView:") fn set_accessory(a: Obj, v: Obj)
+    @objc("window") fn alert_window(a: Obj) -> Obj
+    @objc("setHasDestructiveAction:") fn set_destroys(b: Obj, v: bool)
+    @objc("setKeyEquivalent:") fn set_button_key(b: Obj, s: Obj)
+}
+
+pub extern service Graphics {
+    fn save(c: Obj) = "CGContextSaveGState"
+    fn restore(c: Obj) = "CGContextRestoreGState"
+    fn clip_to(c: Obj, move r: Rect) = "CGContextClipToRect"
+    fn color(c: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn line_color(c: Obj, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBStrokeColor"
+    fn line_width(c: Obj, w: f64) = "CGContextSetLineWidth"
+    fn fill(c: Obj, move r: Rect) = "CGContextFillRect"
+    fn stroke(c: Obj, move r: Rect) = "CGContextStrokeRect"
+    fn begin(c: Obj) = "CGContextBeginPath"
+    fn move_to(c: Obj, x: f64, y: f64) = "CGContextMoveToPoint"
+    fn line_to(c: Obj, x: f64, y: f64) = "CGContextAddLineToPoint"
+    fn add_path(c: Obj, p: Obj) = "CGContextAddPath"
+    fn fill_path(c: Obj) = "CGContextFillPath"
+    fn stroke_path(c: Obj) = "CGContextStrokePath"
+    fn dashes(c: Obj, phase: f64, @ptr lengths: [f64], n: u64) = "CGContextSetLineDash"
+    fn round_rect(move r: Rect, rx: f64, ry: f64, m: u64) -> Obj = "CGPathCreateWithRoundedRect"
+    fn text_matrix(c: Obj, move m: Matrix) = "CGContextSetTextMatrix"
+    fn text_at(c: Obj, x: f64, y: f64) = "CGContextSetTextPosition"
+    fn release(o: Obj) = "CFRelease"
+
+    fn line_new(s: Obj) -> Obj = "CTLineCreateWithAttributedString"
+    fn line_measure(l: Obj, a: u64, d: u64, e: u64) -> f64 = "CTLineGetTypographicBounds"
+    fn line_draw(l: Obj, c: Obj) = "CTLineDraw"
+    fn setter_new(s: Obj) -> Obj = "CTTypesetterCreateWithAttributedString"
+    fn setter_break(t: Obj, from: i64, w: f64) -> i64 = "CTTypesetterSuggestLineBreak"
+    fn setter_line(t: Obj, move r: Range) -> Obj = "CTTypesetterCreateLine"
+    @c_symbol("kCTForegroundColorFromContextAttributeName") fn from_context() -> std.ffi.Ptr<Obj>
+    @c_symbol("NSFontAttributeName") fn font_name() -> std.ffi.Ptr<Obj>
+
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn beep() = "NSBeep"
+}
+
+pub bundle Mac = { Runtime, Foundation, AppKit, Graphics }
+
+/// An autoreleased `NSString`.
+pub fn ns(s: str) -> Obj needs { Mac, std.Unsafe } {
+    Foundation.autorelease(Foundation.string_init(Foundation.alloc(Foundation.string_class()), s, s.len(), 4))
+}
+
+pub fn read_ns(s: Obj) -> str needs { Mac, std.Unsafe } {
+    let n = Foundation.byte_count(s, 4)
+    let at = Foundation.utf8(s)
+    let bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { bytes.push_byte(at.read_at(i)) }
+    bytes.into_str_lossy()
+}
+
+/// An empty, autoreleased `NSMutableArray` or `NSMutableDictionary`.
+pub fn fresh(cls: Obj) -> Obj needs { Mac, std.Unsafe } { Foundation.autorelease(Foundation.new(cls)) }
+
+pub fn ns_list(items: Vec<str>) -> Obj needs { Mac, std.Unsafe } {
+    let a = fresh(Foundation.array_class())
+    for i in items { Foundation.add(a, ns(i)) }
+    a
+}
+
+pub fn option(name: str) -> i64 needs { Mac, std.Unsafe } { Foundation.defaults_int(Foundation.defaults(Foundation.defaults_class()), ns(name)) }
+
+pub fn set_option(name: str, v: i64) needs { Mac, std.Unsafe } { Foundation.defaults_set_int(Foundation.defaults(Foundation.defaults_class()), v, ns(name)) }
+
+pub fn rgb_color(c: u32) -> Obj needs { Mac } {
+    let (r, g, b) = parts_of(c)
+    AppKit.rgb(AppKit.color_class(), r, g, b, 1.0)
+}
+
+/// Red, green and blue from 0 to 1.
+pub fn parts_of(c: u32) -> (f64, f64, f64) { ((c >> 16 & 255).to_f64() / 255.0, (c >> 8 & 255).to_f64() / 255.0, (c & 255).to_f64() / 255.0) }
+
+/// Whether two objects are the same one.
+pub fn same_obj(a: Option<Obj>, b: Obj) -> bool { if a is .Some(x) { x == b } else { false } }
+
+/// How many UTF-16 units, in which macOS counts, a text has up to a byte.
+pub fn units_at(s: str, byte: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(byte, s.len()) {
+        let b = s.byte(i)
+        if b & 0xc0 != 0x80 { n += if b >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+pub fn byte_at(s: str, units: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b & 0xc0 == 0x80 { continue }
+        if n >= units { return i }
+        n += if b >= 0xf0 { 2 } else { 1 }
+    }
+    s.len()
+}

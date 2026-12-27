@@ -1,0 +1,41 @@
+/// Compares what Bloodsheet calculates with the results that another app left in a file.
+namespace bloodsheet
+
+/// Counts the formulas, those that Bloodsheet cannot calculate, and those with another result.
+/// With `show`, it also lists where results differ, by the functions of each formula.
+pub fn audit(mut b: Book, show: bool) -> str needs { std.tasks.Tasks } {
+    let was: Vec<Vec<Value>> = []
+    for s in b.sheets {
+        let list: Vec<Value> = []
+        for f in s.forms { list.push(s.value(f.row, f.col)) }
+        was.push(list)
+    }
+    b.recalc([], true)
+    let (all, opaque, wrong, moving) = (0u64, 0u64, 0u64, 0u64)
+    let out = ""
+    for si in 0..b.sheets.len() {
+        let s = b.sheets[si]
+        for i in 0..s.forms.len() {
+            let f = s.forms[i]
+            if !f.live { continue }
+            all += 1
+            let names = ""
+            for t in tokens(f.src) { if t.kind is .Name { names.push("${cut(f.src, t.from, t.to)} ") } }
+            if f.p.opaque {
+                opaque += 1
+                if show { out.push("opaque: ${names}\n") }
+                continue
+            }
+            if f.p.volatile { moving += 1; continue }
+            let v = s.value(f.row, f.col)
+            let ok = v.same(was[si][i])
+            if v is .Num(x) && was[si][i] is .Num(y) { ok = std.f64.abs(x - y) <= std.f64.abs(y) * 1e-9 + 1e-9 }
+            if ok { continue }
+            wrong += 1
+            if show { out.push("sheet ${si + 1} ${cell_name(f.row, f.col)}: ${kind_name(was[si][i])} became ${kind_name(v)}: ${names}\n") }
+        }
+    }
+    "${out}${all} formulas, ${opaque} not known, ${moving} volatile, ${wrong} different"
+}
+
+priv fn kind_name(v: Value) -> str { match v { .Empty => "empty", .Num(_) => "number", .Text(_) => "text", .Bool(_) => "boolean", .Bad(f) => f.text() } }

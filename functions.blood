@@ -1,0 +1,247 @@
+/// The functions that formulas can use.
+namespace bloodsheet
+
+@derive(Copy, Eq)
+pub enum Fn {
+    Abs, Acos, Address, Aggregate, And, Asin, Atan, Atan2, Average, Averageif, Averageifs, Ceiling, CeilingMath
+    Char, Choose, Choosecols, Clean, Code, Column, Columns, Combin, Concat, Concatenate, Correl, Cos, Count
+    Counta, Countblank, Countif, Countifs, Date, Datedif, Datevalue, Day, Days, Degrees, Dollar, Drop, Edate
+    Effect, Eomonth, Even, Exact, Exp, Fact, False, Filter, Find, Fixed, Floor, FloorMath, Forecast
+    ForecastLinear, Fv, Gcd, Geomean, Hlookup, Hour, Hstack, Hyperlink, If, Iferror, Ifna, Ifs, Index, Indirect
+    Int, Intercept, Ipmt, Irr, Isblank, Iserr, Iserror, Iseven, Isformula, Islogical, Isna, Isnontext, Isnumber
+    Isodd, Isoweeknum, Istext, Large, Lcm, Left, Len, Let, Ln, Log, Log10, Lookup, Lower, Match, Max, Maxifs
+    Median, Mid, Min, Minifs, Minute, Mod, Mode, ModeSngl, Month, Mround, N, Na, Networkdays, Nominal, Not, Now
+    Nper, Npv, Numbervalue, Odd, Offset, Or, Percentile, PercentileInc, Pi, Pmt, Power, Ppmt, Product, Proper
+    Pv, Quartile, QuartileInc, Quotient, Radians, Rand, Randbetween, Rank, RankEq, Rate, Replace, Rept, Right
+    Round, Rounddown, Roundup, Row, Rows, Search, Second, Sequence, Sign, Sin, Sln, Slope, Small, Sort, Sortby
+    Sqrt, Stdev, StdevP, StdevS, Stdevp, Substitute, Subtotal, Sum, Sumif, Sumifs, Sumproduct, Sumsq, Switch, T
+    Take, Tan, Text, Textafter, Textbefore, Textjoin, Textsplit, Time, Timevalue, Today, Transpose, Trim, True
+    Trunc, Type, Unichar, Unicode, Unique, Upper, Value, Var, VarP, VarS, Varp, Vlookup, Vstack, Weekday
+    Weeknum, Workday, Xirr, Xlookup, Xmatch, Xnpv, Xor, Year, Yearfrac
+}
+
+/// What a function takes. One that takes `single` values works on each cell of a block in turn.
+/// Files write the name of a `late` function, one added after 2007, with a prefix.
+pub struct Info { pub id: Fn, pub name: str, pub args: str, pub least: u64, pub most: u64, pub single: bool = false, pub volatile: bool = false, pub late: bool = false }
+
+pub const FUNCTIONS: [Info; 203] = [
+    Info { id: .Abs, name: "ABS", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Acos, name: "ACOS", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Address, name: "ADDRESS", args: "row, column, [absolute], [a1], [sheet]", least: 2, most: 5, single: true }
+    Info { id: .Aggregate, name: "AGGREGATE", args: "function, options, range, …", least: 3, most: 9 }
+    Info { id: .And, name: "AND", args: "logical, …", least: 1, most: 255 }
+    Info { id: .Asin, name: "ASIN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Atan, name: "ATAN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Atan2, name: "ATAN2", args: "x, y", least: 2, most: 2, single: true }
+    Info { id: .Average, name: "AVERAGE", args: "number, …", least: 1, most: 255 }
+    Info { id: .Averageif, name: "AVERAGEIF", args: "range, criteria, [average_range]", least: 2, most: 3 }
+    Info { id: .Averageifs, name: "AVERAGEIFS", args: "average_range, range, criteria, …", least: 3, most: 255 }
+    Info { id: .Ceiling, name: "CEILING", args: "number, [multiple]", least: 1, most: 2, single: true }
+    Info { id: .CeilingMath, name: "CEILING.MATH", args: "number, [multiple], [mode]", least: 1, most: 3, single: true, late: true }
+    Info { id: .Char, name: "CHAR", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Choose, name: "CHOOSE", args: "index, value, …", least: 2, most: 255 }
+    Info { id: .Choosecols, name: "CHOOSECOLS", args: "array, column, …", least: 2, most: 255, late: true }
+    Info { id: .Clean, name: "CLEAN", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Code, name: "CODE", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Column, name: "COLUMN", args: "[reference]", least: 0, most: 1 }
+    Info { id: .Columns, name: "COLUMNS", args: "array", least: 1, most: 1 }
+    Info { id: .Combin, name: "COMBIN", args: "number, chosen", least: 2, most: 2, single: true }
+    Info { id: .Concat, name: "CONCAT", args: "text, …", least: 1, most: 255, late: true }
+    Info { id: .Concatenate, name: "CONCATENATE", args: "text, …", least: 1, most: 255 }
+    Info { id: .Correl, name: "CORREL", args: "array1, array2", least: 2, most: 2 }
+    Info { id: .Cos, name: "COS", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Count, name: "COUNT", args: "value, …", least: 1, most: 255 }
+    Info { id: .Counta, name: "COUNTA", args: "value, …", least: 1, most: 255 }
+    Info { id: .Countblank, name: "COUNTBLANK", args: "range", least: 1, most: 1 }
+    Info { id: .Countif, name: "COUNTIF", args: "range, criteria", least: 2, most: 2 }
+    Info { id: .Countifs, name: "COUNTIFS", args: "range, criteria, …", least: 2, most: 255 }
+    Info { id: .Date, name: "DATE", args: "year, month, day", least: 3, most: 3, single: true }
+    Info { id: .Datedif, name: "DATEDIF", args: "start, end, unit", least: 3, most: 3, single: true }
+    Info { id: .Datevalue, name: "DATEVALUE", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Day, name: "DAY", args: "date", least: 1, most: 1, single: true }
+    Info { id: .Days, name: "DAYS", args: "end, start", least: 2, most: 2, single: true, late: true }
+    Info { id: .Degrees, name: "DEGREES", args: "radians", least: 1, most: 1, single: true }
+    Info { id: .Dollar, name: "DOLLAR", args: "number, [decimals]", least: 1, most: 2, single: true }
+    Info { id: .Drop, name: "DROP", args: "array, rows, [columns]", least: 2, most: 3, late: true }
+    Info { id: .Edate, name: "EDATE", args: "start, months", least: 2, most: 2, single: true }
+    Info { id: .Effect, name: "EFFECT", args: "rate, periods", least: 2, most: 2, single: true }
+    Info { id: .Eomonth, name: "EOMONTH", args: "start, months", least: 2, most: 2, single: true }
+    Info { id: .Even, name: "EVEN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Exact, name: "EXACT", args: "text1, text2", least: 2, most: 2, single: true }
+    Info { id: .Exp, name: "EXP", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Fact, name: "FACT", args: "number", least: 1, most: 1, single: true }
+    Info { id: .False, name: "FALSE", args: "", least: 0, most: 0, single: true }
+    Info { id: .Filter, name: "FILTER", args: "array, include, [if_empty]", least: 2, most: 3, late: true }
+    Info { id: .Find, name: "FIND", args: "find, within, [start]", least: 2, most: 3, single: true }
+    Info { id: .Fixed, name: "FIXED", args: "number, [decimals], [no_commas]", least: 1, most: 3, single: true }
+    Info { id: .Floor, name: "FLOOR", args: "number, [multiple]", least: 1, most: 2, single: true }
+    Info { id: .FloorMath, name: "FLOOR.MATH", args: "number, [multiple], [mode]", least: 1, most: 3, single: true, late: true }
+    Info { id: .Forecast, name: "FORECAST", args: "x, known_y, known_x", least: 3, most: 3 }
+    Info { id: .ForecastLinear, name: "FORECAST.LINEAR", args: "x, known_y, known_x", least: 3, most: 3, late: true }
+    Info { id: .Fv, name: "FV", args: "rate, periods, payment, [present], [type]", least: 3, most: 5, single: true }
+    Info { id: .Gcd, name: "GCD", args: "number, …", least: 1, most: 255 }
+    Info { id: .Geomean, name: "GEOMEAN", args: "number, …", least: 1, most: 255 }
+    Info { id: .Hlookup, name: "HLOOKUP", args: "value, table, row, [approximate]", least: 3, most: 4 }
+    Info { id: .Hour, name: "HOUR", args: "time", least: 1, most: 1, single: true }
+    Info { id: .Hstack, name: "HSTACK", args: "array, …", least: 1, most: 255, late: true }
+    Info { id: .Hyperlink, name: "HYPERLINK", args: "link, [name]", least: 1, most: 2, single: true }
+    Info { id: .If, name: "IF", args: "test, if_true, [if_false]", least: 2, most: 3 }
+    Info { id: .Iferror, name: "IFERROR", args: "value, if_error", least: 2, most: 2 }
+    Info { id: .Ifna, name: "IFNA", args: "value, if_na", least: 2, most: 2, late: true }
+    Info { id: .Ifs, name: "IFS", args: "test, value, …", least: 2, most: 255, late: true }
+    Info { id: .Index, name: "INDEX", args: "array, row, [column]", least: 2, most: 4 }
+    Info { id: .Indirect, name: "INDIRECT", args: "text, [a1]", least: 1, most: 2, volatile: true }
+    Info { id: .Int, name: "INT", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Intercept, name: "INTERCEPT", args: "known_y, known_x", least: 2, most: 2 }
+    Info { id: .Ipmt, name: "IPMT", args: "rate, period, periods, present, [future], [type]", least: 4, most: 6, single: true }
+    Info { id: .Irr, name: "IRR", args: "values, [guess]", least: 1, most: 2 }
+    Info { id: .Isblank, name: "ISBLANK", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Iserr, name: "ISERR", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Iserror, name: "ISERROR", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Iseven, name: "ISEVEN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Isformula, name: "ISFORMULA", args: "reference", least: 1, most: 1, late: true }
+    Info { id: .Islogical, name: "ISLOGICAL", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Isna, name: "ISNA", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Isnontext, name: "ISNONTEXT", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Isnumber, name: "ISNUMBER", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Isodd, name: "ISODD", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Isoweeknum, name: "ISOWEEKNUM", args: "date", least: 1, most: 1, single: true, late: true }
+    Info { id: .Istext, name: "ISTEXT", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Large, name: "LARGE", args: "array, k", least: 2, most: 2 }
+    Info { id: .Lcm, name: "LCM", args: "number, …", least: 1, most: 255 }
+    Info { id: .Left, name: "LEFT", args: "text, [count]", least: 1, most: 2, single: true }
+    Info { id: .Len, name: "LEN", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Let, name: "LET", args: "name, value, …, result", least: 3, most: 253, late: true }
+    Info { id: .Ln, name: "LN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Log, name: "LOG", args: "number, [base]", least: 1, most: 2, single: true }
+    Info { id: .Log10, name: "LOG10", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Lookup, name: "LOOKUP", args: "value, lookup_range, [result_range]", least: 2, most: 3 }
+    Info { id: .Lower, name: "LOWER", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Match, name: "MATCH", args: "value, range, [type]", least: 2, most: 3 }
+    Info { id: .Max, name: "MAX", args: "number, …", least: 1, most: 255 }
+    Info { id: .Maxifs, name: "MAXIFS", args: "max_range, range, criteria, …", least: 3, most: 255, late: true }
+    Info { id: .Median, name: "MEDIAN", args: "number, …", least: 1, most: 255 }
+    Info { id: .Mid, name: "MID", args: "text, start, count", least: 3, most: 3, single: true }
+    Info { id: .Min, name: "MIN", args: "number, …", least: 1, most: 255 }
+    Info { id: .Minifs, name: "MINIFS", args: "min_range, range, criteria, …", least: 3, most: 255, late: true }
+    Info { id: .Minute, name: "MINUTE", args: "time", least: 1, most: 1, single: true }
+    Info { id: .Mod, name: "MOD", args: "number, divisor", least: 2, most: 2, single: true }
+    Info { id: .Mode, name: "MODE", args: "number, …", least: 1, most: 255 }
+    Info { id: .ModeSngl, name: "MODE.SNGL", args: "number, …", least: 1, most: 255, late: true }
+    Info { id: .Month, name: "MONTH", args: "date", least: 1, most: 1, single: true }
+    Info { id: .Mround, name: "MROUND", args: "number, multiple", least: 2, most: 2, single: true }
+    Info { id: .N, name: "N", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Na, name: "NA", args: "", least: 0, most: 0, single: true }
+    Info { id: .Networkdays, name: "NETWORKDAYS", args: "start, end, [holidays]", least: 2, most: 3 }
+    Info { id: .Nominal, name: "NOMINAL", args: "rate, periods", least: 2, most: 2, single: true }
+    Info { id: .Not, name: "NOT", args: "logical", least: 1, most: 1, single: true }
+    Info { id: .Now, name: "NOW", args: "", least: 0, most: 0, volatile: true }
+    Info { id: .Nper, name: "NPER", args: "rate, payment, present, [future], [type]", least: 3, most: 5, single: true }
+    Info { id: .Npv, name: "NPV", args: "rate, value, …", least: 2, most: 255 }
+    Info { id: .Numbervalue, name: "NUMBERVALUE", args: "text, [decimal], [group]", least: 1, most: 3, single: true, late: true }
+    Info { id: .Odd, name: "ODD", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Offset, name: "OFFSET", args: "reference, rows, columns, [height], [width]", least: 3, most: 5, volatile: true }
+    Info { id: .Or, name: "OR", args: "logical, …", least: 1, most: 255 }
+    Info { id: .Percentile, name: "PERCENTILE", args: "array, k", least: 2, most: 2 }
+    Info { id: .PercentileInc, name: "PERCENTILE.INC", args: "array, k", least: 2, most: 2, late: true }
+    Info { id: .Pi, name: "PI", args: "", least: 0, most: 0, single: true }
+    Info { id: .Pmt, name: "PMT", args: "rate, periods, present, [future], [type]", least: 3, most: 5, single: true }
+    Info { id: .Power, name: "POWER", args: "number, power", least: 2, most: 2, single: true }
+    Info { id: .Ppmt, name: "PPMT", args: "rate, period, periods, present, [future], [type]", least: 4, most: 6, single: true }
+    Info { id: .Product, name: "PRODUCT", args: "number, …", least: 1, most: 255 }
+    Info { id: .Proper, name: "PROPER", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Pv, name: "PV", args: "rate, periods, payment, [future], [type]", least: 3, most: 5, single: true }
+    Info { id: .Quartile, name: "QUARTILE", args: "array, quart", least: 2, most: 2 }
+    Info { id: .QuartileInc, name: "QUARTILE.INC", args: "array, quart", least: 2, most: 2, late: true }
+    Info { id: .Quotient, name: "QUOTIENT", args: "number, divisor", least: 2, most: 2, single: true }
+    Info { id: .Radians, name: "RADIANS", args: "degrees", least: 1, most: 1, single: true }
+    Info { id: .Rand, name: "RAND", args: "", least: 0, most: 0, volatile: true }
+    Info { id: .Randbetween, name: "RANDBETWEEN", args: "low, high", least: 2, most: 2, volatile: true }
+    Info { id: .Rank, name: "RANK", args: "number, range, [order]", least: 2, most: 3 }
+    Info { id: .RankEq, name: "RANK.EQ", args: "number, range, [order]", least: 2, most: 3, late: true }
+    Info { id: .Rate, name: "RATE", args: "periods, payment, present, [future], [type], [guess]", least: 3, most: 6, single: true }
+    Info { id: .Replace, name: "REPLACE", args: "text, start, count, new", least: 4, most: 4, single: true }
+    Info { id: .Rept, name: "REPT", args: "text, times", least: 2, most: 2, single: true }
+    Info { id: .Right, name: "RIGHT", args: "text, [count]", least: 1, most: 2, single: true }
+    Info { id: .Round, name: "ROUND", args: "number, digits", least: 1, most: 2, single: true }
+    Info { id: .Rounddown, name: "ROUNDDOWN", args: "number, digits", least: 1, most: 2, single: true }
+    Info { id: .Roundup, name: "ROUNDUP", args: "number, digits", least: 1, most: 2, single: true }
+    Info { id: .Row, name: "ROW", args: "[reference]", least: 0, most: 1 }
+    Info { id: .Rows, name: "ROWS", args: "array", least: 1, most: 1 }
+    Info { id: .Search, name: "SEARCH", args: "find, within, [start]", least: 2, most: 3, single: true }
+    Info { id: .Second, name: "SECOND", args: "time", least: 1, most: 1, single: true }
+    Info { id: .Sequence, name: "SEQUENCE", args: "rows, [columns], [start], [step]", least: 1, most: 4, late: true }
+    Info { id: .Sign, name: "SIGN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Sin, name: "SIN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Sln, name: "SLN", args: "cost, salvage, life", least: 3, most: 3, single: true }
+    Info { id: .Slope, name: "SLOPE", args: "known_y, known_x", least: 2, most: 2 }
+    Info { id: .Small, name: "SMALL", args: "array, k", least: 2, most: 2 }
+    Info { id: .Sort, name: "SORT", args: "array, [column], [order], [by_column]", least: 1, most: 4, late: true }
+    Info { id: .Sortby, name: "SORTBY", args: "array, by, [order], …", least: 2, most: 255, late: true }
+    Info { id: .Sqrt, name: "SQRT", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Stdev, name: "STDEV", args: "number, …", least: 1, most: 255 }
+    Info { id: .StdevP, name: "STDEV.P", args: "number, …", least: 1, most: 255, late: true }
+    Info { id: .StdevS, name: "STDEV.S", args: "number, …", least: 1, most: 255, late: true }
+    Info { id: .Stdevp, name: "STDEVP", args: "number, …", least: 1, most: 255 }
+    Info { id: .Substitute, name: "SUBSTITUTE", args: "text, old, new, [instance]", least: 3, most: 4, single: true }
+    Info { id: .Subtotal, name: "SUBTOTAL", args: "function, range, …", least: 2, most: 254 }
+    Info { id: .Sum, name: "SUM", args: "number, …", least: 1, most: 255 }
+    Info { id: .Sumif, name: "SUMIF", args: "range, criteria, [sum_range]", least: 2, most: 3 }
+    Info { id: .Sumifs, name: "SUMIFS", args: "sum_range, range, criteria, …", least: 3, most: 255 }
+    Info { id: .Sumproduct, name: "SUMPRODUCT", args: "array, …", least: 1, most: 255 }
+    Info { id: .Sumsq, name: "SUMSQ", args: "number, …", least: 1, most: 255 }
+    Info { id: .Switch, name: "SWITCH", args: "value, case, result, …, [default]", least: 3, most: 255, late: true }
+    Info { id: .T, name: "T", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Take, name: "TAKE", args: "array, rows, [columns]", least: 2, most: 3, late: true }
+    Info { id: .Tan, name: "TAN", args: "number", least: 1, most: 1, single: true }
+    Info { id: .Text, name: "TEXT", args: "value, format", least: 2, most: 2, single: true }
+    Info { id: .Textafter, name: "TEXTAFTER", args: "text, delimiter, [instance]", least: 2, most: 3, single: true, late: true }
+    Info { id: .Textbefore, name: "TEXTBEFORE", args: "text, delimiter, [instance]", least: 2, most: 3, single: true, late: true }
+    Info { id: .Textjoin, name: "TEXTJOIN", args: "delimiter, ignore_empty, text, …", least: 3, most: 255, late: true }
+    Info { id: .Textsplit, name: "TEXTSPLIT", args: "text, column_delimiter, [row_delimiter]", least: 2, most: 3, late: true }
+    Info { id: .Time, name: "TIME", args: "hour, minute, second", least: 3, most: 3, single: true }
+    Info { id: .Timevalue, name: "TIMEVALUE", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Today, name: "TODAY", args: "", least: 0, most: 0, volatile: true }
+    Info { id: .Transpose, name: "TRANSPOSE", args: "array", least: 1, most: 1 }
+    Info { id: .Trim, name: "TRIM", args: "text", least: 1, most: 1, single: true }
+    Info { id: .True, name: "TRUE", args: "", least: 0, most: 0, single: true }
+    Info { id: .Trunc, name: "TRUNC", args: "number, [digits]", least: 1, most: 2, single: true }
+    Info { id: .Type, name: "TYPE", args: "value", least: 1, most: 1, single: true }
+    Info { id: .Unichar, name: "UNICHAR", args: "number", least: 1, most: 1, single: true, late: true }
+    Info { id: .Unicode, name: "UNICODE", args: "text", least: 1, most: 1, single: true, late: true }
+    Info { id: .Unique, name: "UNIQUE", args: "array, [by_column], [exactly_once]", least: 1, most: 3, late: true }
+    Info { id: .Upper, name: "UPPER", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Value, name: "VALUE", args: "text", least: 1, most: 1, single: true }
+    Info { id: .Var, name: "VAR", args: "number, …", least: 1, most: 255 }
+    Info { id: .VarP, name: "VAR.P", args: "number, …", least: 1, most: 255, late: true }
+    Info { id: .VarS, name: "VAR.S", args: "number, …", least: 1, most: 255, late: true }
+    Info { id: .Varp, name: "VARP", args: "number, …", least: 1, most: 255 }
+    Info { id: .Vlookup, name: "VLOOKUP", args: "value, table, column, [approximate]", least: 3, most: 4 }
+    Info { id: .Vstack, name: "VSTACK", args: "array, …", least: 1, most: 255, late: true }
+    Info { id: .Weekday, name: "WEEKDAY", args: "date, [type]", least: 1, most: 2, single: true }
+    Info { id: .Weeknum, name: "WEEKNUM", args: "date, [type]", least: 1, most: 2, single: true }
+    Info { id: .Workday, name: "WORKDAY", args: "start, days, [holidays]", least: 2, most: 3 }
+    Info { id: .Xirr, name: "XIRR", args: "values, dates, [guess]", least: 2, most: 3 }
+    Info { id: .Xlookup, name: "XLOOKUP", args: "value, lookup_range, return_range, [if_not_found], [match_mode], [search_mode]", least: 3, most: 6, late: true }
+    Info { id: .Xmatch, name: "XMATCH", args: "value, range, [match_mode], [search_mode]", least: 2, most: 4, late: true }
+    Info { id: .Xnpv, name: "XNPV", args: "rate, values, dates", least: 3, most: 3 }
+    Info { id: .Xor, name: "XOR", args: "logical, …", least: 1, most: 255, late: true }
+    Info { id: .Year, name: "YEAR", args: "date", least: 1, most: 1, single: true }
+    Info { id: .Yearfrac, name: "YEARFRAC", args: "start, end, [basis]", least: 2, most: 3, single: true }
+]
+
+/// The place of a function in `FUNCTIONS`, which is in order of name.
+pub fn find_function(name: str) -> Option<u64> {
+    let up = std.text.ascii_upper_str(name)
+    let lo: u64 = 0
+    let hi = FUNCTIONS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match FUNCTIONS[mid].name.cmp(up) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return .Some(mid)
+        }
+    }
+    .None
+}

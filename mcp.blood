@@ -1,0 +1,173 @@
+/// The Model Context Protocol server that agents such as Claude Code start.
+///
+/// `bloodsheet mcp` speaks MCP over standard input and output. It passes each tool call to the
+/// app over a socket, so that the person sees the changes and can undo them, and it opens the
+/// app if it is closed. `bloodsheet mcp --headless` does the work itself, without a window.
+namespace bloodsheet
+
+pub const VERSION: str = "0.1.0"
+/// The version without a handshake: each request names the version it uses.
+priv const MODERN: str = "2026-07-28"
+
+/// Where the app listens: only this person can reach the folder.
+pub fn socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODSHEET_SOCKET") is .Some(p) { return p }
+    "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/Bloodsheet/agent.sock"
+}
+
+pub fn serve_mcp(headless: bool) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, Pages, std.tasks.Tasks } fails { std.sys.IoError } {
+    let desk = Desk {}
+    let pending = std.bytes.Bytes.new()
+    let done: u64 = 0
+    loop {
+        let from = pending.len()
+        if std.sys.Stdio.read_in(mut pending)? == 0 { return }
+        let start: u64 = 0
+        for i in from..pending.len() {
+            if pending.byte(i) != '\n' { continue }
+            let line = std.text.from_utf8_lossy(pending.view_of()[start..i]).trim().clone()
+            start = i + 1
+            if line.is_empty() { continue }
+            if answer(mut desk, line, headless) is .Some(reply) {
+                std.sys.Stdio.write_out("${reply}\n")?
+            }
+        }
+        if start > 0 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(pending.view_of()[start..pending.len()])
+            pending = move rest
+        }
+    }
+}
+
+priv fn failure(id: str, code: i64, message: str, data: str) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":")
+    std.json.push_str(mut o, message)
+    if !data.is_empty() { o.push_str(",\"data\":${data}") }
+    o.push_str("}}")
+    o.into_str_lossy()
+}
+
+/// The reply to one message, or `None` for a notification.
+fn answer(mut desk: Desk, line: str, headless: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process, Pages, std.tasks.Tasks } {
+    let doc = match try std.json.Doc.parse(line) { .Ok(d) => d, .Err(_) => return .Some(failure("null", -32700, "This is not JSON.", "")) }
+    let q = doc.root()
+    if !q.is_object() { return .Some(failure("null", -32600, "A message has to be an object.", "")) }
+    let idn = q.get("id") ?? return .None
+    let id = std.text.from_utf8_lossy(idn.raw_bytes())
+    let method = if q.get("method") is .Some(m) { m.as_str() ?? "" } else { return .None }
+    let params = q.get("params")
+    let asked: Option<str> = .None
+    if params is .Some(p) {
+        if p.get("_meta") is .Some(m) {
+            if m.get("io.modelcontextprotocol/protocolVersion") is .Some(v) { asked = v.as_str() }
+        }
+    }
+    if asked is .Some(v) {
+        if v != MODERN {
+            let o = std.bytes.Bytes.new()
+            o.push_str("{\"supported\":[\"${MODERN}\"],\"requested\":")
+            std.json.push_str(mut o, v)
+            o.push_str("}")
+            return .Some(failure(id, -32022, "Unsupported protocol version", o.into_str_lossy()))
+        }
+    }
+    let info: str = "{\"name\":\"bloodsheet\",\"title\":\"Bloodsheet\",\"version\":\"${VERSION}\"}"
+    let guide = std.bytes.Bytes.new()
+    std.json.push_str(mut guide, agent_guide())
+    let guide_text = guide.into_str_lossy()
+    let result = match method {
+        "server/discover" => "\"supportedVersions\":[\"${MODERN}\"],\"capabilities\":{\"tools\":{}},\"instructions\":${guide_text},\"ttlMs\":300000,\"cacheScope\":\"public\""
+        "initialize" => {
+            let version = "2025-11-25"
+            if params is .Some(p) {
+                if p.get("protocolVersion") is .Some(v) {
+                    let want = v.as_str() ?? ""
+                    for x in ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] { if x == want { version = want.clone() } }
+                }
+            }
+            "\"protocolVersion\":\"${version}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${info},\"instructions\":${guide_text}"
+        }
+        "ping" => ""
+        "tools/list" => "\"tools\":${agent_tools()},\"ttlMs\":300000,\"cacheScope\":\"public\""
+        "tools/call" => {
+            let name = ""
+            let args = "{}"
+            if params is .Some(p) {
+                if p.get("name") is .Some(n) { name = n.as_str() ?? "" }
+                if p.get("arguments") is .Some(a) { if !a.is_null() { args = std.text.from_utf8_lossy(a.raw_bytes()) } }
+            }
+            if !is_tool(name) { return .Some(failure(id, -32602, "Unknown tool: ${name}", "")) }
+            let got = if headless { desk.run(name, args) } else { forward(name, args) }
+            let (text, failed) = match got { .Ok(t) => (t, false), .Err(e) => (e, true) }
+            let o = std.bytes.Bytes.new()
+            o.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut o, text)
+            o.push_str("}],\"isError\":${failed}")
+            o.into_str_lossy()
+        }
+        _ => return .Some(failure(id, -32601, "Unknown method: ${method}", ""))
+    }
+    if asked is .Some(_) {
+        if !result.is_empty() { result.push(",") }
+        result.push("\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${info}}")
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":{${result}}}")
+}
+
+/// Has the app run a tool.
+fn forward(name: str, args: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process } {
+    let path = socket_path()
+    let .Some(fd) = reach(path) else { return .Err("Bloodsheet did not open. Open the app, or start this server with: bloodsheet mcp --headless") }
+    let got: Result<std.bytes.Bytes, std.sys.IoError> = try exchange(fd, "${name}\n${args}")
+    std.sys.Net.close_quiet(move fd)
+    let bytes = match got { .Ok(b) => b, .Err(_) => return .Err("The connection to Bloodsheet broke.") }
+    if bytes.is_empty() { return .Err("Bloodsheet did not answer. A dialog in its window may be waiting for the person.") }
+    let text = std.text.from_utf8_lossy(bytes.view_of()[1..bytes.len()])
+    if bytes.byte(0) == '+' { .Ok(text) } else { .Err(text) }
+}
+
+/// Connects to the app, which it opens if it is closed.
+fn reach(path: str) -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Process } {
+    for i in 0..200 {
+        match try std.sys.Unix.connect(path) { .Ok(fd) => return .Some(move fd), .Err(_) => {} }
+        if i == 0 { open_app() }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+/// Sends a request and waits for the reply: nothing if none comes in time.
+fn exchange(fd: std.os.Fd, request: str) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, request)?
+    std.sys.Net.shutdown_write(fd)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let out = std.bytes.Bytes.new()
+    let from = std.sys.Clock.now()
+    loop {
+        let n: Result<u64, std.sys.IoError> = try std.sys.Net.recv(fd, mut out)
+        match n {
+            .Ok(k) => { if k == 0 { return out } }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e }
+                if std.sys.Clock.now() - from > 60_000_000_000 { return std.bytes.Bytes.new() }
+                std.sys.Clock.sleep(std.time.nanos(500_000))
+            }
+        }
+    }
+}
+
+/// Opens the app behind the window in use.
+fn open_app() needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let own: Option<str> = (try std.sys.Process.self_path()).ok()
+    let me = own ?? return
+    let real = match try std.sys.Fs.resolve(me) { .Ok(p) => p, .Err(_) => me }
+    let cmd = std.sys.command("/usr/bin/open")
+    std.sys.arg(mut cmd, "-g")
+    if (try real.rfind(".app/")).ok() is .Some(i) { std.sys.arg(mut cmd, cut(real, 0, i + 4)) } else {
+        std.sys.arg(mut cmd, "-b")
+        std.sys.arg(mut cmd, "dev.bloodsheet.app")
+    }
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+}

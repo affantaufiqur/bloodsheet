@@ -1,0 +1,223 @@
+/// Tests with random files and random edits: however a sheet is stored, it has to be the same sheet.
+namespace bloodsheet
+
+priv const BITS: [str; 24] = ["a", "1", "0", "-3", "1.50", "2.25", "\"", "\"\"", "\"x\"", "\"a,b\"", "\"l1\nl2\"", "5\" pipe", ",", ",", ",", "\n", "\n", "\r\n", "2024-02-29", "5%", " ", "é", "TRUE", "1,200.50"]
+
+fn random_text(mut g: std.rand.Rng, n: u64) -> str {
+    let t = ""
+    for _ in 0..n { t.push(BITS[g.below(24)]) }
+    t
+}
+
+fn random_table(mut g: std.rand.Rng, rows: u64) -> str {
+    let t = "id,name,price,day,note\n"
+    for r in 0..rows {
+        t.push("${r},Name ${g.below(50)},${g.below(900)}.${g.below(9) + 1}0,2024-0${g.below(9) + 1}-1${g.below(10)},")
+        let k = g.below(12)
+        t.push(if k == 0 { "\"two\nlines\"" } else if k == 1 { "\"a, b\"" } else if k == 2 { "" } else if k == 3 { "\"q \"\"q\"\"\"" } else if k == 4 { "0012" } else { "plain" })
+        t.push(if g.below(400) == 0 { ",extra\n" } else if g.below(300) == 0 { "\n\n" } else { "\n" })
+    }
+    t
+}
+
+fn same_sheets(a: Book, b: Book) -> Option<str> needs { std.tasks.Tasks } {
+    let x = a.sheets[0]
+    let y = b.sheets[0]
+    if x.used().0 != y.used().0 || x.used().1 != y.used().1 { return .Some("used ${x.used().0}×${x.used().1}, ${y.used().0}×${y.used().1}") }
+    let wide: u64 = 0
+    y.each_row(0, y.rows.len()) { _, row =>
+        y.scan_row(row, 0, 100, false) { c, v =>
+            if !(v.v is .Empty) || v.f != 0 { wide = std.num.max(wide, c + 1) }
+            true
+        }
+        true
+    }
+    if wide != y.used().1.to_u64() { return .Some("${wide} columns, not ${y.used().1}") }
+    for r in 0..x.used().0 {
+        if x.hides(r.to_u64()) != y.hides(r.to_u64()) { return .Some("row ${r} hides") }
+        for c in 0..x.used().1 {
+            let (p, q) = (a.shown_at(0, r, c), b.shown_at(0, r, c))
+            if p != q { return .Some("${cell_name(r, c)}: “${p}”, “${q}”") }
+            if a.input_at(0, r, c) != b.input_at(0, r, c) { return .Some("${cell_name(r, c)} input") }
+            if look_of(a, r, c) != look_of(b, r, c) { return .Some("${cell_name(r, c)} look") }
+        }
+    }
+    // The files may have quotes and ends of lines in different places, but no other cells.
+    let p = read_csv(a.write_csv(0).into_vec(), "t", false, false)
+    let q = read_csv(b.write_csv(0).into_vec(), "t", false, false)
+    if p.sheets[0].used().0 != q.sheets[0].used().0 { return .Some("files with ${p.sheets[0].used().0} and ${q.sheets[0].used().0} rows") }
+    for r in 0..p.sheets[0].used().0 {
+        for c in 0..p.sheets[0].used().1 { if p.shown_at(0, r, c) != q.shown_at(0, r, c) { return .Some("files at ${cell_name(r, c)}: “${p.shown_at(0, r, c)}”, “${q.shown_at(0, r, c)}”") } }
+    }
+    .None
+}
+
+fn look_of(b: Book, r: u32, c: u32) -> str {
+    let st = b.style_of(b.sheets[0].style(r, c))
+    "${st.bold} ${st.fill} ${b.formats[st.format.to_u64()].code}"
+}
+
+test "a file read in parts is the same as one read at once" {
+    provide { std.tasks.PoolTasks } {
+        let g = std.rand.seeded(7)
+        for i in 0..400u64 {
+            let n = g.below(120)
+            let t = random_text(mut g, n)
+            let one = read_in_chunks(std.bytes.of_str(t), "t", false, false, WORK_ROOM, 1_000_000)
+            for chunk in [1u64, 5u64, 33u64] {
+                let other = read_in_chunks(std.bytes.of_str(t), "t", false, false, if chunk == 5 { 0 } else { WORK_ROOM }, chunk)
+                assert (same_sheets(one, other) ?? "") == ""
+                assert (one.csv ?? Csv {}).crlf == (other.csv ?? Csv {}).crlf && (one.csv ?? Csv {}).quote_all == (other.csv ?? Csv {}).quote_all
+            }
+        }
+    }
+}
+
+/// The same as `jump` up or down, one cell at a time.
+fn slow_jump(s: Sheet, r: u32, c: u32, by: i64) -> u32 {
+    let at = r.to_i64() + by
+    if at < 0 { return 0 }
+    if at >= s.limit().to_i64() { return r }
+    let inside = !(s.value(r, c) is .Empty) && !(s.value(at.to_u32(), c) is .Empty)
+    if inside {
+        while at + by >= 0 && !(s.value((at + by).to_u32(), c) is .Empty) { at += by }
+        return at.to_u32()
+    }
+    while at >= 0 && (by < 0 || at < s.rows.len().to_i64()) && s.value(at.to_u32(), c) is .Empty { at += by }
+    if at < 0 { 0 } else if at >= s.rows.len().to_i64() && by > 0 { s.limit() - 1 } else { at.to_u32() }
+}
+
+test "jumps go to the edges of blocks in long sheets" {
+    provide { std.tasks.PoolTasks } {
+        let g = std.rand.seeded(11)
+        let t = ""
+        for r in 0..9000u64 { t.push(if r % 1777 == 5 || (r > 6000 && r < 6050) { "\n" } else if r > 3000 && r < 5500 { ",x,1\n" } else { "a,b,2\n" }) }
+        let b = read_csv_with(std.bytes.of_str(t), "t", false, false, 0)
+        let s = b.sheets[0]
+        for i in 0..400u64 {
+            let r = if i % 2 == 0 { g.below(9100).to_u32() } else { ([5u64, 1782, 3000, 3001, 5499, 5500, 6000, 6050, 0, 8999, 9000][g.below(11)]).to_u32() }
+            let c = g.below(4).to_u32()
+            for by in [1i64, -1i64] { assert (r, c, by, s.jump(r, c, by, 0).0) == (r, c, by, slow_jump(s, r, c, by)) }
+        }
+        assert s.block_at(4000, 1).name() == "B3561:C5336"
+        assert s.sum_for(5000, 2) == "=SUM(C3561:C5000)"
+        assert s.sum_for(6051, 2) == "=SUM(C6051)"
+    }
+}
+
+test "all ways to sort give the same order" {
+    provide { std.tasks.PoolTasks } {
+        let g = std.rand.seeded(3)
+        let t = ""
+        let n: u64 = 21_000
+        for r in 0..n {
+            let few = if g.below(9) == 0 { "" } else { "${g.below(40)}" }
+            let sign = if g.below(3) == 0 { "-" } else { "" }
+            t.push("${few},${["Ab", "ab", "zoé", "B", "TRUE", "7", "x y"][g.below(7)]}${if r % 2 == 0 { "" } else { "c" }},${sign}${g.below(100_000)}.${g.below(900) + 1}5,${if g.below(5) == 0 { "" } else { "k${g.below(1_000_000)}" }}\n")
+        }
+        let b = read_csv(std.bytes.of_str(t), "t", false, false)
+        let a = Area { r0: 1, c0: 0, r1: n.to_u32() - 1, c1: 3 }
+        for falling in [false, true] {
+            let choices: Vec<Vec<u32>> = [[0u32], [1u32], [2u32], [3u32], [0u32, 2u32], [1u32, 0u32], [0u32, 1u32, 3u32]]
+            for cols in choices {
+                let by: Vec<SortKey> = []
+                let keys: Vec<Vec<Value>> = []
+                let down: Vec<bool> = []
+                for c in cols {
+                    by.push(SortKey { col: c, falling: falling != (c == 2) })
+                    down.push(falling != (c == 2))
+                    let col: Vec<Value> = []
+                    for r in 1..n.to_u32() { col.push(b.sheets[0].value(r, c)) }
+                    keys.push(col)
+                }
+                let want = order_of(keys, down, n - 1)
+                for most in [5u64, 1000u64, 1_000_000u64] {
+                    let got = b.sheets[0].sorted_rows(a, by, most)
+                    let wrong = ""
+                    for i in 0..want.len() { if wrong.is_empty() && got[i] != want[i] { wrong = "${falling} ${cols.len()} ${cols[0]} ${most}: ${i} is “${b.sheets[0].value(got[i] + 1, cols[0]).text()}”, not “${b.sheets[0].value(want[i] + 1, cols[0]).text()}”" } }
+                    assert wrong == ""
+                }
+            }
+        }
+    }
+}
+
+/// A random call of a tool of the agent.
+fn random_call(mut g: std.rand.Rng) -> (str, str) {
+    let r = if g.below(4) == 0 { g.below(40) + 1 } else { g.below(2600) + 1 }
+    let c = ["A", "B", "C", "D", "E", "F"][g.below(6)]
+    let e = std.num.min(g.below(6) + 1, 6)
+    let n = g.below(5) + 1
+    match g.below(18) {
+        16 => ("format_cells", "\"range\":\"${c}${g.below(4) + 1}:${c}2700\",\"number_format\":\"${["0.0", "#,##0.00", "0%"][g.below(3)]}\"")
+        17 => ("format_cells", "\"range\":\"${c}${g.below(4) + 1}:G2700\",\"fill\":\"#00EE${g.below(9)}0\"")
+        0 | 1 | 2 => ("write_cells", "\"start\":\"${c}${r}\",\"rows\":[[\"new ${g.below(99)}\",${g.below(999)}],[null,\"2024-03-04\"],[\"\",\"a,\\\"b\\\"\"]]")
+        3 => ("write_cells", "\"start\":\"G${r}\",\"rows\":[[\"=C${g.below(2500) + 1}*2\"],[\"=SUM(A${r}:C${r + 40})\"]]")
+        4 => ("format_cells", "\"range\":\"${c}${r}:${c}${r + g.below(300)}\",\"bold\":true")
+        5 => ("format_cells", "\"range\":\"${c}:${c}\",\"number_format\":\"${["0.00", "#,##0", "yyyy-mm-dd"][g.below(3)]}\"")
+        6 => ("format_cells", "\"range\":\"${r}:${r + n}\",\"fill\":\"#FFEE00\"")
+        7 => ("insert_rows_or_columns", "\"at\":\"${r}\",\"count\":${g.below(30) + 1}")
+        8 => ("delete_rows_or_columns", "\"at\":\"${r}\",\"count\":${g.below(30) + 1}")
+        9 => (if g.below(2) == 0 { "insert_rows_or_columns" } else { "delete_rows_or_columns" }, "\"at\":\"${c}\",\"count\":1")
+        10 | 11 => ("sort_range", "\"by\":[{\"column\":\"${c}\",\"descending\":${g.below(2) == 0}}]")
+        12 => ("filter_rows", if g.below(2) == 0 { "\"column\":\"B\"" } else { "\"column\":\"B\",\"values\":[\"Name ${g.below(50)}\",\"Name ${g.below(50)}\"]" })
+        13 => ("find", "\"text\":\"Name ${e}\",\"replace\":\"Nom ${e}\"")
+        14 => ("undo", "\"steps\":${n}")
+        _ => ("undo", "\"steps\":${n},\"redo\":true")
+    }
+}
+
+fn edits_agree(seed: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } {
+    let g = std.rand.seeded(seed)
+    let t = random_table(mut g, 5000)
+    let d = Desk {}
+    for k in 0..3u64 {
+        let id = d.new_doc()
+        // All cells at hand, none, or some of them.
+        d.docs[k].book = read_in_chunks(std.bytes.of_str(t), "t", false, false, if k == 0 { 100_000_000 } else if k == 1 { 0 } else { 3000 }, 20_000)
+        assert id == k + 1
+    }
+    for i in 0..60u64 {
+        let (name, args) = random_call(mut g)
+        let first = ""
+        for k in 0..3u64 {
+            let answer = match d.run(name, "{\"document\":\"${k + 1}\",${args}}") { .Ok(x) => x, .Err(e) => "ERR ${e}" }
+            if k == 0 { first = answer } else if answer != first { return .Some("${seed} ${i} ${name} ${args}: ${first} | ${answer}") }
+        }
+        if i % 12 == 11 {
+            for k in 1..3u64 { if same_sheets(d.docs[0].book, d.docs[k].book) is .Some(e) { return .Some("${seed} ${i} ${name} ${args} (${k}): ${e}") } }
+        }
+    }
+    // Back to the start, and to the end again.
+    for back in [false, true] {
+        for k in 0..3u64 { while d.docs[k].book.unstep(back) is .Some(_) {} }
+        for k in 1..3u64 { if same_sheets(d.docs[0].book, d.docs[k].book) is .Some(e) { return .Some("${seed} undo ${back} (${k}): ${e}") } }
+        if !back {
+            let now = (try d.docs[1].book.write_csv(0).to_str()).ok() ?? ""
+            let (was, is_now) = (t.split("\n"), now.split("\n"))
+            for i in 0..std.num.min(was.len(), is_now.len()) { if was[i] != is_now[i] { return .Some("${seed} line ${i} was “${was[i]}”, is “${is_now[i]}”") } }
+            if was.len() != is_now.len() { return .Some("${seed}: ${was.len()} lines, now ${is_now.len()}") }
+        }
+    }
+    .None
+}
+
+test "edits give the same sheet however it is stored, 1" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } { for seed in 1u64..3u64 { assert (edits_agree(seed) ?? "") == "" } }
+}
+
+test "edits give the same sheet however it is stored, 2" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } { for seed in 3u64..5u64 { assert (edits_agree(seed) ?? "") == "" } }
+}
+
+test "edits give the same sheet however it is stored, 3" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } { for seed in 5u64..7u64 { assert (edits_agree(seed) ?? "") == "" } }
+}
+
+test "edits give the same sheet however it is stored, 4" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } { for seed in 7u64..9u64 { assert (edits_agree(seed) ?? "") == "" } }
+}
+
+test "edits give the same sheet however it is stored, 5" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } { for seed in 9u64..11u64 { assert (edits_agree(seed) ?? "") == "" } }
+}

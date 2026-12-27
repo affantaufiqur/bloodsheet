@@ -1,0 +1,118 @@
+/// What a cell can hold, and how values turn into each other.
+namespace bloodsheet
+
+@derive(Copy, Eq, Show)
+pub enum Fault { Null, Div, Value, Ref, Name, Num, Na, Circular, Spill }
+
+pub fn Fault.text(f: Fault) -> str {
+    match f {
+        .Null => "#NULL!", .Div => "#DIV/0!", .Value => "#VALUE!", .Ref => "#REF!", .Name => "#NAME?"
+        .Num => "#NUM!", .Na => "#N/A", .Circular => "#CIRC!", .Spill => "#SPILL!"
+    }
+}
+
+pub fn parse_fault(s: str) -> Option<Fault> {
+    for f in [Fault.Null, Fault.Div, Fault.Value, Fault.Ref, Fault.Name, Fault.Num, Fault.Na, Fault.Circular, Fault.Spill] {
+        if std.text.eq_ignore_ascii_case(f.text(), s) { return .Some(f) }
+    }
+    .None
+}
+
+pub enum Value { Empty, Num(f64), Text(str), Bool(bool), Bad(Fault) }
+
+pub fn Value.is_empty(v: Value) -> bool { v is .Empty }
+
+pub fn Value.same(a: Value, b: Value) -> bool {
+    match a {
+        .Empty => b is .Empty
+        .Num(x) => if b is .Num(y) { x == y } else { false }
+        .Text(x) => if b is .Text(y) { x == y } else { false }
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Bad(x) => if b is .Bad(y) { x == y } else { false }
+    }
+}
+
+/// A number as `&` and other text functions write it: up to 15 digits.
+pub fn plain(v: f64) -> str {
+    let a = std.f64.abs(v)
+    if a < 1e15 && std.f64.floor(v) == v { return "${v.to_i64()}" }
+    let s = exact(v)
+    if s.len() <= 16 || a == 0.0 { return s }
+    let whole = std.f64.floor(std.f64.log10(a)).to_i64() + 1
+    if whole > 15 || whole < -4 { return s }
+    trim_zeros(std.text.fmt_f64_fixed(v, std.num.min(15 - whole, 18).to_u64()))
+}
+
+/// The text of a value, without a format.
+pub fn Value.text(v: Value) -> str {
+    match v {
+        .Empty => ""
+        .Num(n) => plain(n)
+        .Text(s) => s.clone()
+        .Bool(b) => if b { "TRUE" } else { "FALSE" }
+        .Bad(f) => f.text()
+    }
+}
+
+/// A value as a number: a text may hold a number or a date.
+pub fn Value.number(v: Value) -> Result<f64, Fault> {
+    match v {
+        .Empty => .Ok(0.0)
+        .Num(n) => .Ok(n)
+        .Bool(b) => .Ok(if b { 1.0 } else { 0.0 })
+        .Bad(f) => .Err(f)
+        .Text(s) => match read_input(s).v {
+            .Num(n) => .Ok(n)
+            _ => .Err(.Value)
+        }
+    }
+}
+
+pub fn Value.truth(v: Value) -> Result<bool, Fault> {
+    match v {
+        .Empty => .Ok(false)
+        .Num(n) => .Ok(n != 0.0)
+        .Bool(b) => .Ok(b)
+        .Bad(f) => .Err(f)
+        .Text(s) => if std.text.eq_ignore_ascii_case(s, "TRUE") { .Ok(true) } else if std.text.eq_ignore_ascii_case(s, "FALSE") { .Ok(false) } else { .Err(.Value) }
+    }
+}
+
+priv fn rank(v: Value) -> u8 {
+    match v { .Empty => 0, .Num(_) => 1, .Text(_) => 2, .Bool(_) => 3, .Bad(_) => 4 }
+}
+
+/// Numbers that differ only in a digit past the fifteenth are equal, as in Excel.
+pub fn close(a: f64, b: f64) -> bool { a == b || std.f64.abs(a - b) <= std.f64.abs(a) * 1e-15 }
+
+pub fn compare_text(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = std.text.ascii_lower(a.byte(i))
+        let y = std.text.ascii_lower(b.byte(i))
+        if x >= 128 || y >= 128 { return std.text.lower(a).cmp(std.text.lower(b)) }
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    a.len().cmp(b.len())
+}
+
+/// The order of values in a sort: numbers, texts, then booleans. Case does not count.
+pub fn Value.compare(a: Value, b: Value) -> Ordering {
+    match a {
+        .Num(x) => if b is .Num(y) { return if close(x, y) { .Equal } else if x < y { .Less } else { .Greater } }
+        .Text(x) => if b is .Text(y) { return compare_text(x, y) }
+        .Bool(x) => if b is .Bool(y) { return if x == y { .Equal } else if y { .Less } else { .Greater } }
+        // An empty cell is 0 beside a number and "" beside a text.
+        .Empty => match b {
+            .Num(_) => return Value.Num(0.0).compare(b)
+            .Text(y) => return if y.is_empty() { .Equal } else { .Less }
+            .Bool(y) => return if y { .Less } else { .Equal }
+            _ => {}
+        }
+        _ => {}
+    }
+    if b is .Empty && !(a is .Empty) {
+        return match b.compare(a) { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+    }
+    rank(a).cmp(rank(b))
+}

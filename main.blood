@@ -1,0 +1,44 @@
+/// Starts Bloodsheet.
+namespace bloodsheet
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i += 1
+    }
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    if first == "mcp" {
+        std.sys.Process.ignore_sigpipe()
+        provide { Pages, std.tasks.PoolTasks } { serve_mcp(args.len() > 1 && args[1] == "--headless")? }
+        return
+    }
+    // macOS may add arguments of its own, such as `-psn_…`.
+    if first.is_empty() || first.starts_with("-") {
+        provide { Mac, std.Unsafe, Callbacks } { run_app() }
+        return
+    }
+    provide { Pages, std.tasks.PoolTasks } {
+        if first == "convert" && args.len() == 3 {
+            let from = std.sys.Clock.now()
+            let b = match open_file(args[1], false) { .Err(e) => { stop("${args[1]}: ${e}"); return }, .Ok(b) => b }
+            let mid = std.sys.Clock.now()
+            b.sheets[b.active].cells_changed = true
+            if save_file(mut b, args[2], kind_of(args[2]) ?? .Xlsx) is .Some(e) { stop("${args[2]}: ${e}"); return }
+            std.sys.Stdio.write_out("read ${(mid - from) / 1_000_000} ms, wrote ${(std.sys.Clock.now() - mid) / 1_000_000} ms, ${b.sheets.len()} sheets, ${b.sheets[b.active].used().0} rows\n")?
+            return
+        }
+        if first == "audit" && args.len() == 2 {
+            match open_file(args[1], false) { .Err(e) => stop("${args[1]}: ${e}"), .Ok(b) => std.sys.Stdio.write_out("${audit(mut b, true)}\n")? }
+            return
+        }
+    }
+    stop("Bloodsheet                         opens the app\nBloodsheet mcp [--headless]        serves agents over standard input and output\nBloodsheet convert IN OUT          converts between .xlsx, .csv, and .tsv\nBloodsheet audit FILE              compares its results with those saved in the file")
+}
+
+/// Tells what is wrong and ends with a failure.
+priv fn stop(why: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(why)
+    std.sys.Process.exit(1)
+}

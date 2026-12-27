@@ -1,0 +1,747 @@
+/// Windows, dialogs and files: what goes on around the grid.
+namespace bloodsheet
+
+/// The window in use.
+pub fn App.current(a: App) -> Option<u64> needs { Mac } {
+    for i in 0..a.wins.len() { if AppKit.is_key(a.wins[i].window) { return .Some(i) } }
+    for i in 0..a.wins.len() { if AppKit.is_main(a.wins[i].window) { return .Some(i) } }
+    a.of_doc(a.desk.front)
+}
+
+priv const NOWHERE: Rect = Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+
+/// A button of the bars: what it does, its picture, its name, and the room before it.
+priv const TOOLS: [(i64, str, str, f64); 23] = [
+    (U_UNDO, "arrow.uturn.backward", "Undo", 0.0)
+    (U_REDO, "arrow.uturn.forward", "Redo", 0.0)
+    (MENU_FORMATS, "", "Number format", 8.0)
+    (F_PERCENT, "percent", "Percent", 4.0)
+    (LESS_DIGITS, "chevron.left.2", "Fewer decimals", 0.0)
+    (MORE_DIGITS, "chevron.right.2", "More decimals", 0.0)
+    (BOLD, "bold", "Bold", 10.0)
+    (ITALIC, "italic", "Italic", 0.0)
+    (UNDERLINE, "underline", "Underline", 0.0)
+    (STRIKE, "strikethrough", "Strikethrough", 0.0)
+    (MENU_COLOR, "character", "Text color", 10.0)
+    (MENU_FILL, "paintbrush", "Fill color", 0.0)
+    (MENU_BORDERS, "squareshape.split.2x2", "Borders", 0.0)
+    (LEFT, "text.alignleft", "Align left", 10.0)
+    (CENTER, "text.aligncenter", "Align center", 0.0)
+    (RIGHT, "text.alignright", "Align right", 0.0)
+    (WRAP, "arrow.turn.down.left", "Wrap text", 0.0)
+    (MERGE, "arrow.left.and.line.vertical.and.arrow.right", "Merge cells", 0.0)
+    (SUM, "sum", "Sum", 10.0)
+    (SORT_UP, "arrow.up", "Sort A to Z", 0.0)
+    (SORT_DOWN, "arrow.down", "Sort Z to A", 0.0)
+    (FILTER, "line.3.horizontal.decrease", "Filter", 0.0)
+    (FIND, "magnifyingglass", "Find and replace", 0.0)
+]
+
+priv fn App.button(a: App, view: Obj, tag: i64, symbol: str, name: str) -> Obj needs { Mac, std.Unsafe } {
+    let b = Foundation.autorelease(AppKit.view_init(Foundation.alloc(AppKit.button_class()), NOWHERE))
+    AppKit.set_bezel(b, 13)
+    AppKit.set_quiet(b, true)
+    let keeps = tag == BOLD || tag == ITALIC || tag == UNDERLINE || tag == STRIKE || tag == WRAP || tag == LEFT || tag == CENTER || tag == RIGHT || tag == MERGE || tag == FILTER
+    AppKit.set_button_type(b, if keeps { 1 } else { 7 })
+    AppKit.set_title(b, ns(if symbol.is_empty() { name } else { "" }))
+    if !symbol.is_empty() {
+        if AppKit.symbol(AppKit.image_class(), ns(symbol), ns(name)) is .Some(image) {
+            AppKit.set_image(b, AppKit.configured(image, AppKit.symbol_size(AppKit.symbol_class(), 13.0, 0.0)))
+            AppKit.set_image_place(b, 1)
+        }
+    } else if AppKit.symbol(AppKit.image_class(), ns("chevron.down"), ns(name)) is .Some(image) {
+        // A button with a menu: its text, then an arrow in the middle of the line.
+        AppKit.set_image(b, AppKit.configured(image, AppKit.symbol_size(AppKit.symbol_class(), 8.5, 0.3)))
+        AppKit.set_image_place(b, 8)
+        AppKit.set_image_near(b, true)
+    }
+    AppKit.set_tip(b, ns(name))
+    AppKit.set_label(b, ns(name))
+    AppKit.set_tag(b, tag)
+    AppKit.set_target(b, .Some(a.controller))
+    AppKit.set_action(b, .Some(Runtime.sel(c"pick:")))
+    AppKit.set_no_focus(b, true)
+    AppKit.add_view(view, b)
+    b
+}
+
+priv fn App.field(a: App, view: Obj, hint: str, name: str, boxed: bool) -> Obj needs { Mac, std.Unsafe } {
+    let f = Foundation.autorelease(AppKit.view_init(Foundation.alloc(if boxed { AppKit.field_class() } else { a.name_class }), NOWHERE))
+    AppKit.set_font(f, AppKit.system_font(AppKit.font_class(), 12.0, 0.0))
+    AppKit.set_placeholder(f, ns(hint))
+    AppKit.set_label(f, ns(name))
+    AppKit.set_bezeled(f, boxed)
+    AppKit.set_draws(f, boxed)
+    AppKit.set_single(f, true)
+    AppKit.set_scrollable(AppKit.cell(f), true)
+    if !boxed { AppKit.set_ring(f, 1) }
+    AppKit.set_delegate(f, .Some(a.controller))
+    AppKit.add_view(view, f)
+    f
+}
+
+/// Opens a window for a document, or gives it the one of an untouched empty document.
+pub fn App.open_window(mut a: App, doc: u64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    if a.of_doc(doc) is .Some(i) {
+        AppKit.show(a.wins[i].window, .None)
+        return
+    }
+    for i in 0..a.wins.len() {
+        let d = a.desk.index(a.wins[i].doc) ?? continue
+        let x = a.desk.docs[d]
+        if !x.path.is_empty() || x.book.changed() || !x.book.undo.is_empty() || a.wins[i].edit is .Some(_) || x.book.sheets[0].used().0 > 0 { continue }
+        a.wins[i].doc = doc
+        a.wins[i].look = Look {}
+        a.wins[i].kept.clear()
+        a.wins[i].on = 0
+        a.wins[i].axis_of = (0, 0, 0.0)
+        a.wins[i].tally_of = (0, "")
+        a.wins[i].hiding.clear()
+        a.wins[i].marked = .None
+        a.wins[i].synced = ""
+        let _ = a.desk.docs.try_remove(d)
+        a.name_window(i)
+        a.refresh(i)
+        AppKit.show(a.wins[i].window, .None)
+        return
+    }
+    a.new_window(doc)
+}
+
+/// Opens a new window for a document.
+pub fn App.new_window(mut a: App, doc: u64) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    a.desk.front = doc
+    let window = AppKit.window_init(Foundation.alloc(AppKit.window_class()), Rect { x: 0.0, y: 0.0, w: 1120.0, h: 720.0 }, 15, 2, false)
+    AppKit.set_release_on_close(window, false)
+    AppKit.set_min_size(window, Point { x: 460.0, y: 320.0 })
+    AppKit.set_restores(window, false)
+    AppKit.set_tabbing(window, 1)
+    AppKit.set_tab_group(window, ns("bloodsheet"))
+    AppKit.set_clear_title(window, true)
+    AppKit.set_title_line(window, 1)
+    let view = Foundation.autorelease(AppKit.view_init(Foundation.alloc(a.grid_class), Rect { x: 0.0, y: 0.0, w: 1120.0, h: 692.0 }))
+    let _ = Runtime.ivar_set(view, c"wm", a.self_)
+    AppKit.set_content(window, view)
+    AppKit.set_mouse_moved(window, true)
+    // Moves, enters and leaves, while the window is in use, over all of the view.
+    let area = Foundation.autorelease(AppKit.tracking_init(Foundation.alloc(AppKit.tracking_class()), NOWHERE, 0x223, view, .None))
+    AppKit.track(view, area)
+    AppKit.accept_drops(view, ns_list(["public.file-url"]))
+    let buttons: Vec<(i64, Obj)> = []
+    for t in TOOLS { buttons.push((t.0, a.button(view, t.0, t.1, t.2))) }
+    let name = a.field(view, "", "Cell", false)
+    AppKit.set_alignment(name, 1)
+    let find = a.field(view, "Find", "Find", true)
+    let change = a.field(view, "Replace with", "Replace with", true)
+    let finders: Vec<(Obj, f64, f64)> = [
+        (find, 10.0, 150.0)
+        (a.button(view, FIND_PREV, "chevron.left", "Find previous"), 230.0, 26.0)
+        (a.button(view, FIND_NEXT, "chevron.right", "Find next"), 256.0, 26.0)
+        (change, 294.0, 150.0)
+        (a.button(view, REPLACE_ONE, "", "Replace"), 450.0, 66.0)
+        (a.button(view, REPLACE_ALL, "", "Replace All"), 518.0, 88.0)
+        (a.button(view, FIND_DONE, "xmark", "Close the find bar"), 612.0, 26.0)
+    ]
+    for x in finders { AppKit.set_hidden(x.0, true) }
+
+    let editor = Foundation.autorelease(AppKit.view_init(Foundation.alloc(AppKit.text_view_class()), NOWHERE))
+    AppKit.set_rich(editor, false)
+    AppKit.set_undoes(editor, true)
+    // A cell holds data: what is typed has to stay as it is.
+    AppKit.set_quotes(editor, false)
+    AppKit.set_dashes(editor, false)
+    AppKit.set_replacement(editor, false)
+    AppKit.set_correction(editor, false)
+    AppKit.set_detection(editor, false)
+    AppKit.set_links(editor, false)
+    AppKit.set_spelling(editor, false)
+    AppKit.set_completion(editor, false)
+    AppKit.set_prediction(editor, 1)
+    AppKit.set_padding(AppKit.container(editor), 0.0)
+    AppKit.set_grows(editor, false)
+    AppKit.set_delegate(editor, .Some(a.controller))
+    AppKit.set_hidden(editor, true)
+    AppKit.set_label(editor, ns("Cell contents"))
+    AppKit.add_view(view, editor)
+
+    AppKit.set_first(window, view)
+    AppKit.set_delegate(window, .Some(a.controller))
+    let first = a.wins.is_empty()
+    a.wins.push(Win { doc, window, view, editor, name, find, change, buttons, finders, used: (0, 0), axis_of: (0, 0, 0.0), hits_of: (0, 0, ""), tally_of: (0, "") })
+    let i = a.wins.len() - 1
+    if !AppKit.use_saved_frame(window, ns("Bloodsheet")) { AppKit.center(window) }
+    if !first { a.corner = AppKit.cascade(window, a.corner) } else { a.corner = AppKit.cascade(window, Point { x: 0.0, y: 0.0 }) }
+    AppKit.set_tells_frame(view, true)
+    Foundation.observe(Foundation.default_center(Foundation.center_class()), a.controller, Runtime.sel(c"framed:"), ns("NSViewFrameDidChangeNotification"), .Some(view))
+    a.name_window(i)
+    a.lay_out(i)
+    a.refresh(i)
+    AppKit.show(window, .None)
+    let _ = AppKit.focus(window, .Some(view))
+}
+
+/// Puts the title of the file on its window.
+pub fn App.name_window(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let x = a.desk.docs[a.doc(i)]
+    let path = x.path.clone()
+    AppKit.set_title(a.wins[i].window, ns(x.title))
+    if path.is_empty() { AppKit.set_url(a.wins[i].window, .None) } else {
+        let url = Foundation.file_url(Foundation.url_class(), ns(path))
+        AppKit.set_url(a.wins[i].window, .Some(url))
+        AppKit.note_recent(AppKit.recent(AppKit.recent_class()), url)
+    }
+}
+
+/// Puts the buttons and fields in their places.
+pub fn App.lay_out(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let size = AppKit.bounds(a.wins[i].view)
+    a.wins[i].w = size.w
+    a.wins[i].h = size.h
+    let x: f64 = 8.0
+    for k in 0..TOOLS.len() {
+        let b = a.wins[i].buttons[k].1
+        let w: f64 = if TOOLS[k].0 == MENU_FORMATS { 100.0 } else { 28.0 }
+        x += TOOLS[k].3
+        // The last ones hide in a narrow window: the menus have them too.
+        AppKit.set_hidden(b, x + w > size.w - 6.0)
+        AppKit.set_view_frame(b, Rect { x, y: 8.0, w, h: 24.0 })
+        x += w + 1.0
+    }
+    AppKit.set_view_frame(a.wins[i].name, Rect { x: 6.0, y: TOOL_H + 6.0, w: NAME_W - 12.0, h: 18.0 })
+    let y = TOOL_H + BAR_H
+    for f in a.wins[i].finders { AppKit.set_view_frame(f.0, Rect { x: f.1, y: y + 7.0, w: f.2, h: 24.0 }) }
+    a.place(i)
+}
+
+/// Goes to cells by their name, such as `B12`, `A1:C4`, `Sheet2!B3` or a name of the workbook.
+pub fn App.go_to(mut a: App, i: u64, text: str) -> bool needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let src = text.trim().clone()
+    let scope = a.desk.docs[d].book.scope()
+    for n in scope.names { if std.text.eq_ignore_ascii_case(n.name, src) { src = n.src.clone() } }
+    let list = tokens(src)
+    if list.is_empty() || !(list[0].kind is .Ref) { return false }
+    let t = list[0]
+    let area = read_ref(src, t.cells, t.to) ?? return false
+    if t.cells > t.from {
+        let id = scope.find(sheet_of_ref(src, t)) ?? return false
+        let si = a.desk.docs[d].book.index(id) ?? return false
+        a.desk.docs[d].book.active = si
+    }
+    let si = a.desk.docs[d].book.active
+    a.wins[i].measure(a.desk.docs[d].book)
+    a.go(i, area.r0, area.c0)
+    if !area.is_cell() {
+        a.wins[i].look.areas = [a.desk.docs[d].book.sheets[si].around(area)]
+        a.wins[i].look.er = area.r1
+        a.wins[i].look.ec = area.c1
+    }
+    let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].view))
+    true
+}
+
+/// A key in one of the fields. True if it is done.
+pub fn App.field_key(mut a: App, i: u64, field: Obj, name: str) -> bool needs { Mac, std.Unsafe, std.sys.Clock, std.tasks.Tasks } {
+    let w = a.wins[i].window
+    if field == a.wins[i].name {
+        if name == "cancelOperation:" {
+            a.wins[i].synced = ""
+            let _ = AppKit.focus(w, .Some(a.wins[i].view))
+            a.refresh(i)
+            return true
+        }
+        if name != "insertNewline:" { return false }
+        if !a.go_to(i, read_ns(AppKit.field_text(field))) { a.wins[i].note = "There is no such cell or name." }
+        a.wins[i].synced = ""
+        a.refresh(i)
+        return true
+    }
+    match name {
+        "cancelOperation:" => { a.find(i, false); true }
+        "insertNewline:" => {
+            if field == a.wins[i].find {
+                let shift = if AppKit.current_event(AppKit.shared_app(AppKit.app_class())) is .Some(v) { AppKit.mods(v) & SFT != 0 } else { false }
+                a.find_next(i, if shift { 0 - 1 } else { 1 }, false)
+            } else { a.act(i, REPLACE_ONE) }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Takes a window away with its document.
+pub fn App.forget(mut a: App, window: Obj) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env } {
+    let i = a.of_view(window) ?? return
+    let w = a.wins.try_remove(i) ?? return
+    AppKit.set_delegate(w.editor, .None)
+    AppKit.set_delegate(w.window, .None)
+    for f in [w.name, w.find, w.change] { AppKit.set_delegate(f, .None) }
+    Foundation.unobserve(Foundation.default_center(Foundation.center_class()), a.controller, ns("NSViewFrameDidChangeNotification"), .Some(w.view))
+    AppKit.save_frame(w.window, ns("Bloodsheet"))
+    Foundation.autorelease(w.window)
+    a.drop_copy(w.doc)
+    if a.desk.index(w.doc) is .Some(d) { let _ = a.desk.docs.try_remove(d) }
+}
+
+/// Shows what an agent changed or opened.
+pub fn App.sync(mut a: App) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let k: u64 = 0
+    while k < a.desk.docs.len() {
+        let id = a.desk.docs[k].id
+        if a.of_doc(id) is .None { a.open_window(id) }
+        k += 1
+    }
+    for i in 0..a.wins.len() {
+        let d = a.doc(i)
+        a.desk.docs[d].book.show_a_sheet()
+        a.wins[i].synced = ""
+        a.refresh(i)
+        a.name_window(i)
+    }
+}
+
+// Copies for the case of a crash
+
+pub fn support_folder() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/Bloodsheet" }
+
+priv fn copy_path(doc: u64) -> str needs { std.sys.Env } { "${support_folder()}/Recovery/${doc}.xlsx" }
+
+priv fn App.drop_copy(mut a: App, doc: u64) needs { std.sys.Fs, std.sys.Env } {
+    let i: u64 = 0
+    while i < a.rescued.len() {
+        if a.rescued[i].0 == doc {
+            let _ = a.rescued.try_remove(i)
+            let _ = (try std.sys.Fs.remove(copy_path(doc))).ok()
+            let _ = (try std.sys.Fs.remove("${copy_path(doc)}.txt")).ok()
+        } else { i += 1 }
+    }
+}
+
+pub fn App.drop_copies(mut a: App) needs { std.sys.Fs, std.sys.Env } { while !a.rescued.is_empty() { a.drop_copy(a.rescued[0].0) } }
+
+/// Keeps a copy of each document that has changes, some time after they were made.
+priv fn App.rescue(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    for d in 0..a.desk.docs.len() {
+        let (id, rev, changed) = (a.desk.docs[d].id, a.desk.docs[d].book.rev, a.desk.docs[d].book.changed())
+        if !changed {
+            a.drop_copy(id)
+            continue
+        }
+        let have = false
+        for x in a.rescued { if x.0 == id && x.1 == rev { have = true } }
+        if have { continue }
+        // Very large books would stop the window for too long.
+        let cells: u64 = 0
+        for s in a.desk.docs[d].book.sheets { let u = s.used(); cells += u.0.to_u64() * u.1.to_u64() }
+        if cells > 400_000 { continue }
+        let _ = (try std.sys.Fs.make_dir_all("${support_folder()}/Recovery")).ok()
+        let bytes = a.desk.docs[d].book.write_xlsx()
+        if write_whole(copy_path(id), bytes, 0o600) is .Some(_) { continue }
+        let about = std.bytes.Bytes.new()
+        about.push_str(a.desk.docs[d].title)
+        let _ = write_whole("${copy_path(id)}.txt", about, 0o600)
+        let i: u64 = 0
+        while i < a.rescued.len() { if a.rescued[i].0 == id { let _ = a.rescued.try_remove(i) } else { i += 1 } }
+        a.rescued.push((id, rev))
+    }
+}
+
+/// Comes every few seconds: reads files again that another app changed, and keeps copies.
+pub fn App.watch(mut a: App) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Clock, Pages, std.tasks.Tasks } {
+    a.ticks += 1
+    if a.busy { return }
+    for i in 0..a.wins.len() {
+        let d = a.doc(i)
+        let path = a.desk.docs[d].path.clone()
+        if path.is_empty() || a.desk.docs[d].book.changed() || a.wins[i].edit is .Some(_) { continue }
+        let time = file_time(path)
+        if time == 0 || time == a.desk.docs[d].time { continue }
+        // A file that is only half written fails: the next time comes soon.
+        let b = match open_file(path, a.desk.day_first) { .Ok(b) => b, .Err(_) => continue }
+        let at = a.desk.docs[d].book.active
+        if at < b.sheets.len() { if !b.sheets[at].hidden { b.active = at } }
+        a.desk.docs[d].book = move b
+        a.desk.docs[d].time = time
+        a.wins[i].axis_of = (0, 0, 0.0)
+        a.wins[i].tally_of = (0, "")
+        a.wins[i].hits_of = (0, 0, "")
+        a.wins[i].hiding.clear()
+        a.wins[i].marked = .None
+        a.wins[i].note = "Another app changed this file: this is the new version."
+        a.refresh(i)
+    }
+    let quiet = true
+    for w in a.wins { if w.edit is .Some(_) { quiet = false }; if !(w.drag is .None) { quiet = false } }
+    if quiet && a.ticks % 6 == 0 { a.rescue() }
+}
+
+// Dialogs. They run while the state is closed.
+
+/// Asks a question. The answer is the number of the button.
+priv fn question(title: str, text: str, buttons: Vec<str>) -> u64 needs { Mac, std.Unsafe } {
+    let w = fresh(AppKit.alert_class())
+    AppKit.set_question(w, ns(title))
+    AppKit.set_details(w, ns(text))
+    for b in buttons {
+        let x = AppKit.add_button(w, ns(b))
+        if b == "Delete" || b == "Don’t Save" { AppKit.set_destroys(x, true) }
+        if b == "Cancel" { AppKit.set_button_key(x, ns("\u{1b}")) }
+        if b == "Don’t Save" {
+            AppKit.set_button_key(x, ns("d"))
+            AppKit.set_mods(x, CMD)
+        }
+    }
+    (AppKit.run_modal(w) - 1000).to_u64()
+}
+
+/// Asks for a short text.
+priv fn ask_text(title: str, text: str, now: str, yes: str) -> Option<str> needs { Mac, std.Unsafe } {
+    let w = fresh(AppKit.alert_class())
+    AppKit.set_question(w, ns(title))
+    AppKit.set_details(w, ns(text))
+    let _ = AppKit.add_button(w, ns(yes))
+    let _ = AppKit.add_button(w, ns("Cancel"))
+    let f = Foundation.autorelease(AppKit.view_init(Foundation.alloc(AppKit.field_class()), Rect { x: 0.0, y: 0.0, w: 230.0, h: 24.0 }))
+    AppKit.set_field_text(f, ns(now))
+    AppKit.set_label(f, ns(title))
+    AppKit.set_accessory(w, f)
+    AppKit.set_first(AppKit.alert_window(w), f)
+    if AppKit.run_modal(w) != 1000 { return .None }
+    .Some(read_ns(AppKit.field_text(f)).trim().clone())
+}
+
+/// Opens the state, or answers false if it is open already.
+pub fn with_app(at: Ref, f: (mut App) -> () from { f }) -> bool needs { Mac, std.Unsafe } {
+    let pool = Runtime.pool_push()
+    let done = std.hot.try_with_box_mut<App, ()>(at.raw, f).is_some()
+    Runtime.pool_pop(pool)
+    done
+}
+
+/// Does the work that waits, one after the other.
+pub fn run_jobs(at: Ref) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env, Pages, std.tasks.Tasks } {
+    let first = false
+    let _ = with_app(at) { mut a =>
+        first = !a.busy
+        a.busy = true
+    }
+    if !first { return }
+    loop {
+        let job: Option<Job> = .None
+        let _ = with_app(at) { mut a =>
+            if a.jobs.is_empty() { a.busy = false } else { job = a.jobs.try_remove(0) }
+        }
+        let .Some(j) = job else { return }
+        let pool = Runtime.pool_push()
+        run_job(at, move j)
+        Runtime.pool_pop(pool)
+    }
+}
+
+priv fn later(at: Ref, j: Job) needs { Mac, std.Unsafe } { let _ = with_app(at) { mut a => a.jobs.push(j.clone()) } }
+
+priv fn run_job(at: Ref, move j: Job) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env, Pages, std.tasks.Tasks } {
+    match j {
+        .Open => {
+            let p = AppKit.open_panel(AppKit.open_panel_class())
+            AppKit.set_many(p, true)
+            AppKit.set_types(p, ns_list(["xlsx", "xlsm", "csv", "tsv", "txt"]))
+            if AppKit.run_modal(p) != 1 { return }
+            later(at, .OpenPaths { paths: paths_of(AppKit.panel_urls(p)) })
+        }
+        .OpenPaths { paths } => {
+            for p in paths {
+                let wrong: Option<str> = .None
+                let _ = with_app(at) { mut a =>
+                    match a.desk.open(p) {
+                        .Ok(id) => a.open_window(id)
+                        .Err(e) => wrong = .Some(e)
+                    }
+                }
+                if wrong is .Some(e) { let _ = question("“${file_name(p)}” did not open.", e, ["OK"]) }
+            }
+        }
+        .Say { title, text } => { let _ = question(title, text, ["OK"]) }
+        .Save { doc, then } => save(at, doc, then, false)
+        .SaveAs { doc, then } => save(at, doc, then, true)
+        .Close { doc } => { let _ = close_doc(at, doc, .Close) }
+        .Quit => {
+            let next: Option<u64> = .None
+            let _ = with_app(at) { mut a =>
+                for i in 0..a.wins.len() {
+                    if a.wins[i].edit is .Some(_) { if !a.finish(i) { return } }
+                    let d = a.doc(i)
+                    let id = a.desk.docs[d].id
+                    let lost = false
+                    for x in a.lost { if x == id { lost = true } }
+                    if !lost && a.desk.docs[d].book.changed() {
+                        next = .Some(id)
+                        return
+                    }
+                }
+                a.quitting = true
+            }
+            if next is .Some(id) {
+                if !close_doc(at, id, .Quit) { let _ = with_app(at) { mut a => a.lost.clear() } }
+                return
+            }
+            let done = false
+            let _ = with_app(at) { mut a =>
+                done = a.quitting
+                if done { a.drop_copies() }
+            }
+            if done { AppKit.terminate(AppKit.shared_app(AppKit.app_class()), .None) }
+        }
+        .RenameSheet { doc } => {
+            let old = ""
+            let _ = with_app(at) { a => if a.desk.index(doc) is .Some(d) { old = a.desk.docs[d].book.sheets[a.desk.docs[d].book.active].name.clone() } }
+            let text = "Give the sheet a new name."
+            let now = old.clone()
+            loop {
+                let .Some(new) = ask_text("Rename Sheet", text, now, "Rename") else { return }
+                if new == old { return }
+                let wrong: Option<str> = .None
+                let _ = with_app(at) { mut a =>
+                    let d = a.desk.index(doc) ?? return
+                    let si = a.desk.docs[d].book.active
+                    wrong = a.desk.docs[d].book.sheet_name_error(new, .Some(si))
+                    if wrong is .None { a.desk.docs[d].book.rename_sheet(si, new) }
+                    if a.of_doc(doc) is .Some(i) { a.refresh(i) }
+                }
+                let .Some(e) = wrong else { return }
+                text = e
+                now = new
+            }
+        }
+        .DeleteSheet { doc } => {
+            let name = ""
+            let _ = with_app(at) { a => if a.desk.index(doc) is .Some(d) { name = a.desk.docs[d].book.sheets[a.desk.docs[d].book.active].name.clone() } }
+            if question("Delete “${name}”?", "This removes the sheet and all that is in it. You can undo this until you close the document.", ["Delete", "Cancel"]) != 0 { return }
+            let _ = with_app(at) { mut a =>
+                let d = a.desk.index(doc) ?? return
+                a.desk.docs[d].book.delete_sheet(a.desk.docs[d].book.active)
+                a.desk.docs[d].book.show_a_sheet()
+                if a.of_doc(doc) is .Some(i) { a.refresh(i) }
+            }
+        }
+        .Ask { doc, what } => ask_size(at, doc, what)
+        .GoTo { doc } => {
+            let .Some(t) = ask_text("Go to Cell", "Type a cell such as B12, an area such as A1:C4, or a name.", "", "Go") else { return }
+            let _ = with_app(at) { mut a =>
+                let i = a.of_doc(doc) ?? return
+                if !a.go_to(i, t) { a.wins[i].note = "There is no such cell or name." }
+                a.refresh(i)
+            }
+        }
+        .Menu { doc, what, at: place } => {
+            let menu: Option<Obj> = .None
+            let view: Option<Obj> = .None
+            let _ = with_app(at) { mut a =>
+                let i = a.of_doc(doc) ?? return
+                a.wins[i].drag = .None
+                if what is .Filter { .. } { a.filter_at = place }
+                menu = .Some(Foundation.retain(a.menu_for(i, what)))
+                view = .Some(a.wins[i].view)
+            }
+            if menu is .Some(m) && view is .Some(v) {
+                let _ = AppKit.pop_up(m, .None, place, v)
+                let _ = Foundation.autorelease(m)
+            }
+        }
+        .ColorPanel => {
+            let p = AppKit.color_panel(AppKit.color_panel_class())
+            let _ = with_app(at) { mut a =>
+                AppKit.set_target(p, .Some(a.controller))
+                AppKit.set_action(p, .Some(Runtime.sel(c"paint:")))
+                a.panel_doc = 0
+            }
+            AppKit.set_continuous(p, false)
+            AppKit.order_front(p, .None)
+        }
+        .Recover => recover(at)
+    }
+}
+
+pub fn paths_of(urls: Obj) -> Vec<str> needs { Mac, std.Unsafe } {
+    let out: Vec<str> = []
+    for i in 0..Foundation.count(urls) { if Foundation.url_path(Foundation.at(urls, i)) is .Some(p) { out.push(read_ns(p)) } }
+    out
+}
+
+priv fn ask_size(at: Ref, doc: u64, what: Question) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let now = ""
+    let _ = with_app(at) { mut a =>
+        let i = a.of_doc(doc) ?? return
+        let d = a.doc(i)
+        a.wins[i].measure(a.desk.docs[d].book)
+        let l = a.wins[i].look
+        let b = a.desk.docs[d].book
+        now = match what {
+            .Format => b.formats[b.style_of(b.sheets[b.active].style(l.r, l.c)).format.to_u64()].code.clone()
+            .Width => "${std.f64.round(a.wins[i].cols.size(l.c) / a.wins[i].zoom).to_i64()}"
+            .Height => "${std.f64.round(a.wins[i].rows.size(l.r) / a.wins[i].zoom).to_i64()}"
+        }
+    }
+    let got = match what {
+        .Format => ask_text("Number Format", "Type a format code as in Excel, such as #,##0.00 or d mmm yyyy.", now, "Apply")
+        .Width => ask_text("Column Width", "Type the width in points.", now, "Apply")
+        .Height => ask_text("Row Height", "Type the height in points.", now, "Apply")
+    }
+    let .Some(t) = got else { return }
+    let size: Option<f64> = (try std.num.parse_f64(t)).ok()
+    let _ = with_app(at) { mut a =>
+        let i = a.of_doc(doc) ?? return
+        let d = a.doc(i)
+        let si = a.desk.docs[d].book.active
+        let areas = a.wins[i].look.areas.clone()
+        let n = a.wins[i].look.now()
+        if what is .Format { a.desk.docs[d].book.set_format(si, areas, t) } else {
+            let v = size ?? 0.0
+            if v < 4.0 || v > 2000.0 { a.wins[i].note = "Type a number from 4 to 2000." } else if what is .Width {
+                a.desk.docs[d].book.set_cols(si, n.c0, n.c1, "Column Width") { x, _ => x.w = v.to_f32(); x.hidden = false }
+            } else { a.desk.docs[d].book.set_rows(si, n.r0, std.num.min(n.r1, n.r0 + 100_000), "Row Height") { x => x.h = v.to_f32(); x.hidden = false } }
+        }
+        a.refresh(i)
+    }
+}
+
+/// Saves a document. With `ask_name` or without a file, it asks where.
+priv fn save(at: Ref, doc: u64, then: Then, ask_name: bool) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let path = ""
+    let title = ""
+    let loss: Option<str> = .None
+    let newer = false
+    let stop = true
+    let _ = with_app(at) { mut a =>
+        let i = a.of_doc(doc) ?? return
+        if a.wins[i].edit is .Some(_) { if !a.finish(i) { return } }
+        let d = a.doc(i)
+        path = a.desk.docs[d].path.clone()
+        title = a.desk.docs[d].title.clone()
+        if !path.is_empty() {
+            let known = false
+            for x in a.plain_ok { if x == doc { known = true } }
+            if !(a.desk.docs[d].kind is .Xlsx) && !known { loss = a.desk.docs[d].book.csv_loss() }
+            let time = file_time(path)
+            newer = time != 0 && time != a.desk.docs[d].time
+        }
+        stop = false
+        a.refresh(i)
+    }
+    if stop { return }
+    let excel = false
+    if !ask_name && !path.is_empty() {
+        if loss is .Some(why) {
+            match question("Save “${title}” as CSV?", "${why} Save it as an Excel file to keep all.", ["Save as Excel…", "Save as CSV", "Cancel"]) {
+                0 => excel = true
+                1 => { let _ = with_app(at) { mut a => a.plain_ok.push(doc) } }
+                _ => return
+            }
+        }
+        if newer && !excel {
+            if question("Another app changed “${title}”.", "If you save, your version takes the place of the other one.", ["Save", "Cancel"]) != 0 { return }
+        }
+    }
+    let to = ""
+    if ask_name || path.is_empty() || excel {
+        let p = AppKit.save_panel(AppKit.save_panel_class())
+        let as_csv = !excel && !path.is_empty() && !path.ends_with(".xlsx") && !path.ends_with(".xlsm")
+        AppKit.set_types(p, ns_list(if as_csv { ["csv", "tsv", "txt", "xlsx"] } else { ["xlsx", "csv", "tsv"] }))
+        AppKit.set_hide_ending(p, false)
+        AppKit.set_file_name(p, ns(if path.is_empty() || excel { "${bare_name(title)}.xlsx" } else { file_name(path) }))
+        AppKit.set_message(p, ns("End the name with .xlsx for Excel, or with .csv for plain values."))
+        if !path.is_empty() { AppKit.set_folder(p, Foundation.file_url(Foundation.url_class(), ns(part_folder(path)))) }
+        if AppKit.run_modal(p) != 1 { return }
+        let .Some(url) = AppKit.panel_url(p) else { return }
+        let .Some(x) = Foundation.url_path(url) else { return }
+        to = read_ns(x)
+        if kind_of(to) is .None { to = "${to}.xlsx" }
+    }
+    let wrong: Option<str> = .None
+    let _ = with_app(at) { mut a =>
+        let i = a.of_doc(doc) ?? return
+        let d = a.doc(i)
+        let was = a.desk.docs[d].path.clone()
+        wrong = a.desk.save(d, to)
+        a.wins[i].synced = ""
+        if wrong is .None {
+            a.name_window(i)
+            a.drop_copy(doc)
+            a.wins[i].note = if !to.is_empty() && a.desk.docs[d].path == was && was != to { "Saved a copy as ${file_name(to)}" } else { "Saved" }
+        }
+        a.refresh(i)
+    }
+    if wrong is .Some(e) {
+        let _ = question("“${title}” was not saved.", e, ["OK"])
+        return
+    }
+    finish_then(at, doc, then)
+}
+
+priv fn finish_then(at: Ref, doc: u64, then: Then) needs { Mac, std.Unsafe } {
+    match then {
+        .Nothing => {}
+        .Close => {
+            let window: Option<Obj> = .None
+            let _ = with_app(at) { a => if a.of_doc(doc) is .Some(i) { window = .Some(a.wins[i].window) } }
+            if window is .Some(w) { AppKit.close(w) }
+        }
+        .Quit => later(at, .Quit)
+    }
+}
+
+/// Asks about changes before a document closes. False if the person wants to go on.
+priv fn close_doc(at: Ref, doc: u64, then: Then) -> bool needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let changed = false
+    let title = ""
+    let stop = true
+    let _ = with_app(at) { mut a =>
+        let i = a.of_doc(doc) ?? return
+        if a.wins[i].edit is .Some(_) { if !a.finish(i) { return } }
+        let d = a.doc(i)
+        changed = a.desk.docs[d].book.changed()
+        title = a.desk.docs[d].title.clone()
+        stop = false
+    }
+    if stop { return false }
+    if changed {
+        let _ = with_app(at) { a => if a.of_doc(doc) is .Some(i) { AppKit.show(a.wins[i].window, .None) } }
+        match question("Save the changes to “${title}”?", "Your changes are lost if you do not save them.", ["Save", "Cancel", "Don’t Save"]) {
+            0 => {
+                save(at, doc, then, false)
+                return true
+            }
+            2 => { let _ = with_app(at) { mut a => a.lost.push(doc) } }
+            _ => return false
+        }
+    }
+    finish_then(at, doc, then)
+    true
+}
+
+/// Offers what was open when the app ended without warning.
+priv fn recover(at: Ref) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Env, Pages, std.tasks.Tasks } {
+    let folder: str = "${support_folder()}/Recovery"
+    let names: Vec<str> = []
+    if (try std.sys.Fs.list(folder)).ok() is .Some(all) { for x in all { if x.name.ends_with(".xlsx") { names.push(x.name.clone()) } } }
+    if names.is_empty() { return }
+    let yes = question("Bloodsheet closed without warning.", if names.len() == 1 { "There is a copy of a document with changes that were not saved." } else { "There are copies of ${names.len()} documents with changes that were not saved." }, ["Open", "Delete"]) == 0
+    for n in names {
+        let path = "${folder}/${n}"
+        if yes {
+            let title = "Document"
+            if (try std.sys.Fs.read_text("${path}.txt")).ok() is .Some(t) { title = t.trim().clone() }
+            let _ = with_app(at) { mut a =>
+                let b = match open_file(path, a.desk.day_first) { .Ok(b) => b, .Err(_) => return }
+                // It has changes that no file has.
+                b.saved = b.rev + 1_000_000
+                let id = a.desk.next
+                a.desk.next += 1
+                a.desk.docs.push(Doc { id, book: move b, title: "${bare_name(title)} (recovered)" })
+                a.open_window(id)
+            }
+        }
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let _ = (try std.sys.Fs.remove("${path}.txt")).ok()
+    }
+}

@@ -1,0 +1,723 @@
+/// How rows keep their cells in little memory: in the text of the CSV file, packed in blocks, or, for
+/// the few rows in work and for small sheets, in lists of cells.
+namespace bloodsheet
+
+/// The height, outline level and look of a row. A height of 0 is the sheet's own.
+@derive(Copy, Eq)
+pub struct RowLook { pub h: f32 = 0.0, pub level: u8 = 0, pub s: u32 = 0 }
+
+/// A row in work. While `raw`, its fields are still those of the CSV file, `len` bytes from `at` on.
+pub struct Hot { pub cells: Vec<Cell> = [], pub raw: bool = false, pub len: u32 = 0, pub at: u64 = 0 }
+
+/// Other looks for the fields of a column that are still only in the CSV file: pairs of an old look
+/// and a new one, and one for fields without text, or 0.
+@derive(Eq)
+pub struct Dye { pub swaps: Vec<(u32, u32)> = [], pub bare: u32 = 0 }
+
+/// A row that was only in the CSV file until someone changed it.
+@derive(Copy)
+pub struct Line { pub r: u32, pub at: u64, pub len: u32 }
+
+/// Number formats that fields of the CSV file have, with the looks that show them.
+pub struct Seen { pub codes: Vec<str> = [], pub formats: Vec<NumFmt> = [], pub styles: Vec<u32> = [], pub places: Vec<u32> = [], pub day: u32 = 0 }
+
+priv const BLOCK: u64 = 1_048_576
+/// Sheets up to this many cells stay in work, where they are fastest to read.
+pub const WORK_ROOM: u64 = 160_000
+
+// Rows
+
+pub fn Sheet.hides(s: Sheet, r: u64) -> bool { s.look_mark(r) & HIDDEN_ROW != 0 }
+
+pub fn Sheet.look_mark(s: Sheet, r: u64) -> u32 {
+    // Rows of the CSV file that nobody touched have none.
+    if s.looks.is_empty() || r >= s.rows.n { return 0 }
+    let k = s.rows.part_of(r)
+    if s.rows.parts[k].open() { s.rows.parts[k].own[r - s.rows.starts[k]].look } else { 0 }
+}
+
+pub fn Sheet.row_look(s: Sheet, r: u64) -> RowLook {
+    let i = s.look_mark(r) & ~HIDDEN_ROW
+    if i == 0 { RowLook {} } else { s.looks[i.to_u64() - 1] }
+}
+
+pub fn Sheet.dress_row(mut s: Sheet, r: u64, x: RowLook, hidden: bool) {
+    s.rows.grow(r + 1)
+    if s.looks.is_empty() { s.looks.push(RowLook {}) }
+    let i: u32 = 0
+    if x != (RowLook {}) {
+        // One of the last ones is most often the same.
+        let k = s.looks.len()
+        let stop = if k > 64 { k - 64 } else { 0 }
+        while k > stop && i == 0 {
+            k -= 1
+            if s.looks[k] == x { i = k.to_u32() + 1 }
+        }
+        if i == 0 {
+            s.looks.push(x)
+            i = s.looks.len().to_u32()
+        }
+    }
+    if hidden { i = i | HIDDEN_ROW }
+    if s.look_mark(r) == i { return }
+    let row = s.row_at(r)
+    row.look = i
+    put_row(mut s, r, row)
+}
+
+/// How many bytes the row takes in the CSV file, if none of its fields changed.
+pub fn Sheet.raw_row(s: Sheet, row: Row) -> Option<(u64, u64)> {
+    let kind = row.at & KIND
+    if kind == IN_TEXT { return .Some((row.at & PLACE, row.len.to_u64())) }
+    if kind == IN_WORK {
+        let h = s.hot[row.at & PLACE]
+        return if h.raw { .Some((h.at, h.len.to_u64())) } else { .None }
+    }
+    if kind == IN_BLOCK {
+        let d = s.blocks[(row.at & PLACE) >> 32].view_of()
+        let at = row.at & 0xffff_ffff
+        if d[at] == 0 { return .None }
+        at += 1
+        let from = take_uint(d, mut at)
+        return .Some((from, take_uint(d, mut at)))
+    }
+    .None
+}
+
+/// How many fields a line of the CSV file has.
+pub fn Sheet.count_fields(s: Sheet, from: u64, len: u64) -> u32 {
+    let n: u32 = 0
+    s.scan_text(from, len, 0, MAX_COLS.to_u64() * 4, false) { _, _ =>
+        n += 1
+        true
+    }
+    n
+}
+
+// Reading
+
+/// Reads the cells of a row that are not empty, from column `from` up to `to`, until `f` says false.
+/// Without `words`, texts come empty, which is faster. Cells of a formula come with its result.
+pub fn Sheet.scan(s: Sheet, r: u64, from: u64, to: u64, words: bool, f: (u64, Cell) -> bool) { if r < s.rows.n { s.scan_row(s.row_at(r), from, to, words, f) } }
+
+/// The same for a row at hand. `each_row` gives many of them faster than one at a time.
+pub fn Sheet.scan_row(s: Sheet, row: Row, from: u64, to: u64, words: bool, f: (u64, Cell) -> bool) {
+    if from >= to { return }
+    let kind = row.at & KIND
+    if kind == IN_TEXT {
+        if !s.dyes.is_empty() {
+            s.scan_dyed(row, from, to, words, f)
+            return
+        }
+        s.scan_text(row.at & PLACE, row.len.to_u64(), from, to, words) { c, x => if x.v is .Empty { true } else { f(c, x) } }
+        return
+    }
+    if kind == IN_WORK {
+        let cells = s.hot[row.at & PLACE].cells.view_of()
+        for c in from..std.num.min(to, cells.len()) {
+            let x = cells[c]
+            if x.f != 0 && x.f & FILLED == 0 {
+                if !f(c, Cell { v: s.forms[x.f.to_u64() - 1].v.clone(), f: x.f, s: x.s }) { return }
+                continue
+            }
+            if x.v is .Empty && x.f == 0 && x.s == 0 { continue }
+            if !f(c, x) { return }
+        }
+        return
+    }
+    if kind == IN_BLOCK { s.scan_block(row.at & PLACE, from, to, words, f) }
+}
+
+/// A line of the file whose columns got other looks.
+priv fn Sheet.scan_dyed(s: Sheet, row: Row, from: u64, to: u64, words: bool, f: (u64, Cell) -> bool) {
+    let next = from
+    let going = true
+    let n = s.dyes.len()
+    s.scan_text(row.at & PLACE, row.len.to_u64(), from, to, words) { c, x =>
+        next = c + 1
+        if x.v is .Empty { if c < n && s.dyes[c].bare != 0 { going = f(c, Cell { s: s.dyes[c].bare }) } } else {
+            let style = if c < n { s.dyes[c].of(x.s) } else { x.s }
+            going = if style == x.s { f(c, x) } else { f(c, Cell { v: x.v.clone(), s: style }) }
+        }
+        going
+    }
+    if !going { return }
+    for c in next..std.num.min(to, n) { if s.dyes[c].bare != 0 && !f(c, Cell { s: s.dyes[c].bare }) { return } }
+}
+
+/// The look that a field of the file has instead of `s`.
+pub fn Dye.of(d: Dye, s: u32) -> u32 {
+    for p in d.swaps { if p.0 == s { return p.1 } }
+    s
+}
+
+pub fn Sheet.scan_text(s: Sheet, start: u64, len: u64, from: u64, to: u64, words: bool, f: (u64, Cell) -> bool) {
+    let t = s.text
+    let d = s.delimiter
+    let at = start
+    let end = start + len
+    let c: u64 = 0
+    loop {
+        if at < end && t.byte(at) == '"' {
+            let a = at
+            at += 1
+            while at < end {
+                at = std.text.find_byte_in(t, at, end, '"')
+                if at + 1 < end && t.byte(at + 1) == '"' {
+                    at += 2
+                    continue
+                }
+                break
+            }
+            at = std.num.min(at + 1, end)
+            while at < end && t.byte(at) != d { at += 1 }
+            if c >= from {
+                let field = unquoted(t, a, at)
+                let x = known_field(s.seen, field, 0, field.len(), words)
+                if !f(c, x) { return }
+            }
+        } else {
+            let a = at
+            while at < end && t.byte(at) != d { at += 1 }
+            if c >= from {
+                let x = known_field(s.seen, s.text, a, at, words)
+                if !f(c, x) { return }
+            }
+        }
+        c += 1
+        if at >= end || c >= to { return }
+        at += 1
+    }
+}
+
+pub fn Sheet.scan_block(s: Sheet, place: u64, from: u64, to: u64, words: bool, f: (u64, Cell) -> bool) {
+    let d = s.blocks[place >> 32].view_of()
+    let at = place & 0xffff_ffff
+    let raw = d[at] != 0
+    at += 1
+    if raw {
+        let _ = take_uint(d, mut at)
+        let _ = take_uint(d, mut at)
+    }
+    let n = std.num.min(take_uint(d, mut at), to)
+    let c: u64 = 0
+    while c < n {
+        let tag = d[at]
+        at += 1
+        let kind = tag & 7
+        if kind == T_GAP {
+            c += take_uint(d, mut at)
+            continue
+        }
+        let x = Cell {}
+        if tag & 8 != 0 { x.s = take_uint(d, mut at).to_u32() }
+        if tag & 16 != 0 { x.f = take_uint(d, mut at).to_u32() }
+        let want = c >= from
+        match kind {
+            T_INT => {
+                let z = take_uint(d, mut at)
+                let v = (z >> 1).to_f64()
+                if z & 1 != 0 { v = 0.0 - v }
+                let places = (tag >> 5).to_u64()
+                x.v = .Num(if places == 0 { v } else { v / TENS[places] })
+            }
+            T_NUM => {
+                x.v = .Num(std.f64.from_bits(std.bytes.load_u64_le(d, at)))
+                at += 8
+            }
+            T_TEXT => {
+                let len = take_uint(d, mut at)
+                if want { x.v = .Text(if words { std.text.from_utf8_lossy(d[at..at + len]) } else { "" }) }
+                at += len
+            }
+            T_BOOL => x.v = .Bool(tag & 32 != 0)
+            T_BAD => {
+                x.v = .Bad(FAULTS[d[at].to_u64()])
+                at += 1
+            }
+            _ => {}
+        }
+        if want {
+            if x.f != 0 && x.f & FILLED == 0 { x.v = s.forms[x.f.to_u64() - 1].v.clone() }
+            if !f(c, x) { return }
+        }
+        c += 1
+    }
+}
+
+/// The cells of a row from column `from` up to `to`, with empty ones in between.
+pub fn Sheet.line(s: Sheet, r: u64, from: u64, to: u64) -> Vec<Cell> { s.line_of(s.row_at(r), from, to) }
+
+pub fn Sheet.line_of(s: Sheet, row: Row, from: u64, to: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.with_capacity(to - from)
+    s.scan_row(row, from, to, true) { c, x =>
+        while out.len() < c - from { out.push(Cell {}) }
+        out.push(x.clone())
+        true
+    }
+    while out.len() < to - from { out.push(Cell {}) }
+    out
+}
+
+/// How many cells a row has, up to its last one that is not empty.
+pub fn Sheet.row_len(s: Sheet, row: Row) -> u64 {
+    let n: u64 = 0
+    s.scan_row(row, 0, MAX_COLS.to_u64(), false) { c, _ =>
+        n = c + 1
+        true
+    }
+    n
+}
+
+/// Whether a row may have formulas in it.
+pub fn Row.may_count(row: Row) -> bool { row.at & COUNTS != 0 }
+
+/// The cell at a place, unless it is empty and has no look.
+pub fn Sheet.cell(s: Sheet, r: u32, c: u32) -> Option<Cell> {
+    let out: Option<Cell> = .None
+    s.scan(r.to_u64(), c.to_u64(), c.to_u64() + 1, true) { _, x =>
+        out = .Some(x.clone())
+        false
+    }
+    out
+}
+
+/// The mark of a cell that has a formula or a part of its result, or 0.
+pub fn Sheet.mark_at(s: Sheet, r: u64, c: u64) -> u32 {
+    if s.in_col.is_empty() || r >= s.rows.n { return 0 }
+    let k = s.rows.part_of(r)
+    // Lines of the file have no formulas.
+    if !s.rows.parts[k].open() { return 0 }
+    let row = s.rows.parts[k].own[r - s.rows.starts[k]]
+    if !row.may_count() { return 0 }
+    let out: u32 = 0
+    s.scan_row(row, c, c + 1, false) { _, x =>
+        out = x.f
+        false
+    }
+    out
+}
+
+// Blocks
+
+priv const T_NONE: u8 = 0
+priv const T_INT: u8 = 1
+priv const T_NUM: u8 = 2
+priv const T_TEXT: u8 = 3
+priv const T_BOOL: u8 = 4
+priv const T_BAD: u8 = 5
+priv const T_GAP: u8 = 7
+priv const TENS: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0]
+priv const FAULTS: [Fault; 9] = [Fault.Null, Fault.Div, Fault.Value, Fault.Ref, Fault.Name, Fault.Num, Fault.Na, Fault.Circular, Fault.Spill]
+
+priv fn take_uint(d: [u8], mut at: u64) -> u64 {
+    let b = d[at]
+    at += 1
+    if b < 128 { return b.to_u64() }
+    let v = (b & 127).to_u64()
+    let shift: u64 = 7
+    loop {
+        b = d[at]
+        at += 1
+        v = v | ((b & 127).to_u64() << shift)
+        if b < 128 { return v }
+        shift += 7
+    }
+}
+
+priv fn put_uint(mut d: Vec<u8>, n: u64) {
+    let v = n
+    while v >= 128 {
+        d.push((v & 127).to_u8() | 128)
+        v = v >> 7
+    }
+    d.push(v.to_u8())
+}
+
+/// A number as digits without a point, and how many of them are after it.
+priv fn as_digits(v: f64) -> Option<(u64, u64)> {
+    let a = std.f64.abs(v)
+    if !(a < 1e15) || (v == 0.0 && std.f64.to_bits(v) != 0) { return .None }
+    for k in 0..5u64 {
+        let m = std.f64.round(a * TENS[k])
+        if m < 9e15 && m / TENS[k] == a { return .Some((m.to_u64() * 2 + (if v < 0.0 { 1 } else { 0 }), k)) }
+    }
+    .None
+}
+
+priv fn put_cell_bytes(mut d: Vec<u8>, x: Cell) {
+    let tag: u8 = (if x.s != 0 { 8u8 } else { 0u8 }) | (if x.f != 0 { 16u8 } else { 0u8 })
+    let own = x.f != 0 && x.f & FILLED == 0
+    let digits: Option<(u64, u64)> = .None
+    if !own {
+        match x.v {
+            .Num(v) => {
+                digits = as_digits(v)
+                tag = tag | (if digits is .Some(p) { T_INT | (p.1.to_u8() << 5) } else { T_NUM })
+            }
+            .Text(_) => tag = tag | T_TEXT
+            .Bool(y) => tag = tag | T_BOOL | (if y { 32u8 } else { 0u8 })
+            .Bad(_) => tag = tag | T_BAD
+            .Empty => {}
+        }
+    }
+    d.push(tag)
+    if x.s != 0 { put_uint(mut d, x.s.to_u64()) }
+    if x.f != 0 { put_uint(mut d, x.f.to_u64()) }
+    if own { return }
+    match x.v {
+        .Num(v) => if digits is .Some(p) { put_uint(mut d, p.0) } else { d.push_u64_le(std.f64.to_bits(v)) }
+        .Text(t) => {
+            put_uint(mut d, t.len())
+            d.push_str(t)
+        }
+        .Bad(e) => for i in 0..9u64 { if FAULTS[i] == e { d.push(i.to_u8()) } }
+        _ => {}
+    }
+}
+
+/// Puts cells in a block, and gives the row for them.
+priv fn pack_cells(mut blocks: Vec<Vec<u8>>, cells: Vec<Cell>, raw: Option<(u64, u64)>) -> Row {
+    let n = cells.len()
+    while n > 0 && cells[n - 1].v is .Empty && cells[n - 1].f == 0 && cells[n - 1].s == 0 { n -= 1 }
+    if n == 0 && raw is .None { return Row {} }
+    if blocks.is_empty() || blocks[blocks.len() - 1].len() + 16_384 > BLOCK { blocks.push(Vec.with_capacity(BLOCK)) }
+    let b = blocks.len() - 1
+    let from = blocks[b].len()
+    let counts = false
+    if raw is .Some(p) {
+        blocks[b].push(1)
+        put_uint(mut blocks[b], p.0)
+        put_uint(mut blocks[b], p.1)
+    } else { blocks[b].push(0) }
+    put_uint(mut blocks[b], n)
+    let c: u64 = 0
+    while c < n {
+        let k = c
+        while cells[k].v is .Empty && cells[k].f == 0 && cells[k].s == 0 { k += 1 }
+        if k > c {
+            blocks[b].push(T_GAP)
+            put_uint(mut blocks[b], k - c)
+            c = k
+        }
+        if cells[c].f != 0 { counts = true }
+        put_cell_bytes(mut blocks[b], cells[c])
+        c += 1
+    }
+    Row { at: IN_BLOCK | (if counts { COUNTS } else { 0 }) | (b << 32) | from, len: (blocks[b].len() - from).to_u32() }
+}
+
+// Writing
+
+/// Takes the cells of a row in work, to change them. The answer is the place in `Sheet.hot`.
+priv fn warm(mut s: Sheet, r: u64) -> u64 {
+    s.rows.grow(r + 1)
+    let row = s.row_at(r)
+    let kind = row.at & KIND
+    if kind == IN_WORK { return row.at & PLACE }
+    let h = Hot {}
+    if kind == IN_TEXT { s.turned.push(Line { r: r.to_u32(), at: row.at, len: row.len }) }
+    if row.at != 0 {
+        if s.raw_row(row) is .Some(p) {
+            h.raw = kind != IN_TEXT || !s.dyed
+            h.at = p.0
+            h.len = p.1.to_u32()
+        }
+        s.scan_row(row, 0, MAX_COLS.to_u64(), true) { c, x =>
+            while h.cells.len() < c { h.cells.push(Cell {}) }
+            // What a formula gives is with the formula.
+            h.cells.push(if x.f != 0 && x.f & FILLED == 0 { Cell { f: x.f, s: x.s } } else { x.clone() })
+            true
+        }
+    }
+    let i = s.hot.len()
+    s.hot.push(move h)
+    put_row(mut s, r, Row { at: IN_WORK | (row.at & COUNTS) | i, look: row.look })
+    i
+}
+
+/// Puts rows in work into blocks, from `from` up to `to`. Their places in `Sheet.hot` stay, but empty.
+priv fn cool_rows(mut s: Sheet, from: u64, to: u64) {
+    if s.hot.is_empty() || s.rows.n == 0 || from >= to { return }
+    for k in s.rows.part_of(from)..s.rows.parts.len() {
+        if s.rows.starts[k] >= to { return }
+        for i in 0..s.rows.parts[k].own.len() {
+            let row = s.rows.parts[k].own[i]
+            let r = s.rows.starts[k] + i
+            if row.at & KIND != IN_WORK || r < from || r >= to { continue }
+            let h = std.mem.replace(mut s.hot[row.at & PLACE], Hot {})
+            let new = pack_cells(mut s.blocks, h.cells, if h.raw { .Some((h.at, h.len.to_u64())) } else { .None })
+            new.look = row.look
+            s.rows.parts[k].own[i] = new
+        }
+    }
+}
+
+/// Puts all rows in work into blocks.
+pub fn Sheet.cool_all(mut s: Sheet) {
+    cool_rows(mut s, 0, s.rows.n)
+    s.hot = []
+}
+
+/// Keeps the rows in work few.
+priv fn cool(mut s: Sheet) {
+    let n = s.hot.len()
+    if n > 256 && n * std.num.max(s.extent.1.to_u64(), 4) > s.work_room { s.cool_all() }
+}
+
+/// Puts a cell in its place. The value of a formula goes to the formula.
+priv fn set_cell(mut s: Sheet, r: u32, c: u32, move cell: Cell) {
+    let ci = c.to_u64()
+    let plain_ = cell.v is .Empty && cell.f == 0
+    if plain_ && cell.s == 0 && r.to_u64() >= s.rows.n { return }
+    let h = warm(mut s, r.to_u64())
+    if s.hot[h].cells.len() <= ci {
+        if plain_ && cell.s == 0 { return }
+        while s.hot[h].cells.len() <= ci { s.hot[h].cells.push(Cell {}) }
+    }
+    s.hot[h].raw = false
+    note_col(mut s, c)
+    if plain_ {
+        // The last row or column may be empty now.
+        if r + 1 >= s.extent.0 || c + 1 >= s.extent.1 { s.extent_known = false }
+    } else { s.extent = (std.num.max(s.extent.0, r + 1), std.num.max(s.extent.1, c + 1)) }
+    if cell.f != 0 {
+        let row = s.row_at(r.to_u64())
+        if !row.may_count() { put_row(mut s, r.to_u64(), Row { at: row.at | COUNTS, ..row }) }
+        if cell.f & FILLED == 0 { s.forms[cell.f.to_u64() - 1].v = std.mem.replace(mut cell.v, Value.Empty) }
+    }
+    s.hot[h].cells[ci] = move cell
+}
+
+/// Gives a cell another look. A row of a CSV file keeps its bytes if `same` says that they still fit.
+priv fn set_look(mut s: Sheet, r: u32, c: u32, style: u32, same: bool) {
+    let ci = c.to_u64()
+    if style == 0 && r.to_u64() >= s.rows.n { return }
+    let h = warm(mut s, r.to_u64())
+    if s.hot[h].cells.len() <= ci {
+        if style == 0 { return }
+        while s.hot[h].cells.len() <= ci { s.hot[h].cells.push(Cell {}) }
+    }
+    if !same { s.hot[h].raw = false }
+    s.hot[h].cells[ci].s = style
+}
+
+/// Adds or replaces the cells of a whole row.
+priv fn put_line(mut s: Sheet, r: u64, move cells: Vec<Cell>) {
+    s.rows.grow(r + 1)
+    let look = s.look_mark(r)
+    if s.hot.len() * std.num.max(s.extent.1.to_u64(), 4) > s.work_room {
+        let row = pack_cells(mut s.blocks, cells, .None)
+        row.look = look
+        put_row(mut s, r, row)
+        return
+    }
+    let counts = false
+    for x in cells { if x.f != 0 { counts = true } }
+    let i = s.hot.len()
+    s.hot.push(Hot { cells })
+    put_row(mut s, r, Row { at: IN_WORK | (if counts { COUNTS } else { 0 }) | i, look })
+}
+
+/// Finds how far the sheet is in use, after a change that may have made it smaller.
+priv fn find_extent(mut s: Sheet) {
+    if s.extent_known { return }
+    s.extent = s.measure_used()
+    s.extent_known = true
+}
+
+/// How many rows and columns have something in them.
+pub fn Sheet.used(s: Sheet) -> (u32, u32) { if s.extent_known { s.extent } else { s.measure_used() } }
+
+/// Looks for the last row and the last column with something in them. The column that `extent` has is
+/// never too low, so that the search can stop there, which most often is in the first row.
+pub fn Sheet.measure_used(s: Sheet) -> (u32, u32) {
+    let rows: u64 = 0
+    let k = s.rows.parts.len()
+    while k > 0 && rows == 0 {
+        k -= 1
+        s.each_row(s.rows.starts[k], s.rows.starts[k] + s.rows.parts[k].n) { r, row =>
+            s.scan_row(row, 0, MAX_COLS.to_u64(), false) { _, x =>
+                if x.v is .Empty && x.f == 0 { return true }
+                rows = r + 1
+                false
+            }
+            true
+        }
+    }
+    let cols: u64 = 0
+    let most = s.extent.1.to_u64()
+    k = 0
+    while k < s.rows.parts.len() && cols < most {
+        // Once a line as wide as the file can be was there, others in its text say nothing new.
+        let wide = cols >= s.text_cols.to_u64()
+        if !(wide && !s.rows.parts[k].open()) {
+            s.each_line(s.rows.starts[k], s.rows.starts[k] + s.rows.parts[k].n) { row =>
+                if cols >= most || (cols >= s.text_cols.to_u64() && row.plain_line() is .Some(_)) { return }
+                s.scan_row(s.full_row(row), cols, most, false) { c, x =>
+                    if !(x.v is .Empty) || x.f != 0 { cols = c + 1 }
+                    true
+                }
+            }
+        }
+        k += 1
+    }
+    (rows.to_u32(), cols.to_u32())
+}
+
+/// Puts rows back into the text of the CSV file.
+priv fn turn_back(mut s: Sheet, list: Vec<Line>) {
+    for x in list {
+        let look = s.look_mark(x.r.to_u64())
+        put_row(mut s, x.r.to_u64(), Row { at: x.at, len: x.len, look })
+    }
+}
+
+/// How many columns these rows need.
+priv fn width_of(s: Sheet, rows: Rows) -> u32 {
+    let n: u64 = 0
+    for p in rows.parts {
+        if !p.open() { n = std.num.max(n, s.text_cols.to_u64()) }
+        for row in p.own { n = std.num.max(n, s.row_len(s.full_row(row))) }
+    }
+    n.to_u32()
+}
+
+/// Copies what rows still have in old blocks to new ones.
+priv fn move_rows(mut rows: Rows, old: Vec<Vec<u8>>, mut blocks: Vec<Vec<u8>>) {
+    for p in mut rows.parts { move_own(mut p.own, old, mut blocks) }
+}
+
+priv fn move_own(mut rows: Vec<Row>, old: Vec<Vec<u8>>, mut blocks: Vec<Vec<u8>>) {
+    for r in mut rows {
+        if r.at & KIND != IN_BLOCK { continue }
+        let len = r.len.to_u64()
+        if blocks.is_empty() || blocks[blocks.len() - 1].len() + std.num.max(len, 16_384) > BLOCK { blocks.push(Vec.with_capacity(std.num.max(BLOCK, len))) }
+        let b = blocks.len() - 1
+        let to = blocks[b].len()
+        let from = r.at & 0xffff_ffff
+        blocks[b].push_bytes(old[(r.at & PLACE) >> 32].view_range(from, from + len))
+        r.at = (r.at & (KIND | COUNTS)) | (b << 32) | to
+    }
+}
+
+priv fn packed(rows: Rows) -> u64 {
+    let n: u64 = 0
+    for p in rows.parts { for r in p.own { if r.at & KIND == IN_BLOCK { n += r.len.to_u64() } } }
+    n
+}
+
+/// Gives back the memory of cells that changed since, once it is worth the work.
+pub fn Book.tidy(mut b: Book, si: u64) {
+    let all: u64 = 0
+    for x in b.sheets[si].blocks { all += x.len() }
+    if all < b.sheets[si].kept * 2 + 4_000_000 { return }
+    let id = b.sheets[si].id
+    let live = packed(b.sheets[si].rows)
+    for list in [b.undo.view_of(), b.redo.view_of()] {
+        for x in list {
+            for c in x.changes {
+                match c {
+                    .AddRows { sheet, rows, .. } => if sheet == id { live += packed(rows) }
+                    .AddCols { sheet, rows, .. } => if sheet == id { live += packed(rows) }
+                    .CutCols { sheet, rows, .. } => if sheet == id { live += packed(rows) }
+                    .Reorder { sheet, rows, .. } => if sheet == id { live += packed(rows) }
+                    _ => {}
+                }
+            }
+        }
+    }
+    b.sheets[si].kept = live
+    if live * 3 > all * 2 { return }
+    let old = std.mem.replace(mut b.sheets[si].blocks, [])
+    let new: Vec<Vec<u8>> = []
+    move_rows(mut b.sheets[si].rows, old, mut new)
+    // Steps to undo have rows of this sheet too.
+    move_steps(mut b.undo, id, old, mut new)
+    move_steps(mut b.redo, id, old, mut new)
+    b.sheets[si].blocks = move new
+}
+
+priv fn move_steps(mut steps: Vec<Step>, id: u32, old: Vec<Vec<u8>>, mut blocks: Vec<Vec<u8>>) {
+    for i in 0..steps.len() {
+        for k in 0..steps[i].changes.len() {
+            let mine = match steps[i].changes[k] { .AddRows { sheet, .. } => sheet == id, .AddCols { sheet, .. } => sheet == id, .CutCols { sheet, .. } => sheet == id, .Reorder { sheet, .. } => sheet == id, _ => false }
+            if !mine { continue }
+            let c = std.mem.replace(mut steps[i].changes[k], Change.Formulas { list: [] })
+            steps[i].changes[k] = match move c {
+                .AddRows { sheet, at, rows } => {
+                    move_rows(mut rows, old, mut blocks)
+                    Change.AddRows { sheet, at, rows }
+                }
+                .AddCols { sheet, at, cols, rows, width } => {
+                    move_rows(mut rows, old, mut blocks)
+                    Change.AddCols { sheet, at, cols, rows, width }
+                }
+                .Reorder { sheet, at, order, rows } => {
+                    move_rows(mut rows, old, mut blocks)
+                    Change.Reorder { sheet, at, order, rows }
+                }
+                .CutCols { sheet, at, count, rows, width } => {
+                    move_rows(mut rows, old, mut blocks)
+                    Change.CutCols { sheet, at, count, rows, width }
+                }
+                x => x
+            }
+        }
+    }
+}
+
+/// The look that this cell has at a place.
+pub fn Sheet.style_in(s: Sheet, x: Cell, r: u32, c: u32) -> u32 { if x.s != 0 || !(x.v is .Empty) || x.f != 0 { x.s } else { s.bare_style(r, c) } }
+
+/// The look that a cell has itself.
+pub fn Sheet.own_style(s: Sheet, r: u32, c: u32) -> u32 {
+    let out: u32 = 0
+    s.scan(r.to_u64(), c.to_u64(), c.to_u64() + 1, false) { _, x =>
+        out = x.s
+        false
+    }
+    out
+}
+
+/// A row for the sheet with these cells, not in it yet.
+priv fn new_row(mut s: Sheet, cells: Vec<Cell>, look: u32) -> Row {
+    let row = pack_cells(mut s.blocks, cells, .None)
+    if look != 0 {
+        s.looks.push(RowLook { s: look })
+        row.look = s.looks.len().to_u32()
+    }
+    row
+}
+
+/// The place of a row in the text of the CSV file, if it is still only there.
+pub fn Row.plain_line(row: Row) -> Option<(u64, u64)> { if row.at & KIND == IN_TEXT { .Some((row.at & PLACE, row.len.to_u64())) } else { .None } }
+
+/// Gives the marks of the cells in a column that have formulas or parts of their results.
+pub fn Sheet.each_mark(s: Sheet, from: u64, to: u64, c: u64, f: (u32) -> ()) {
+    if s.rows.n == 0 || from >= s.rows.n { return }
+    let r = from
+    let to = std.num.min(to, s.rows.n)
+    for k in s.rows.part_of(from)..s.rows.parts.len() {
+        let end = std.num.min(s.rows.starts[k] + s.rows.parts[k].n, to)
+        if s.rows.parts[k].open() {
+            while r < end {
+                let row = s.rows.parts[k].own[r - s.rows.starts[k]]
+                if row.may_count() {
+                    s.scan_row(row, c, c + 1, false) { _, x =>
+                        if x.f != 0 { f(x.f) }
+                        false
+                    }
+                }
+                r += 1
+            }
+        }
+        r = end
+        if r >= to { return }
+    }
+}
+
+pub fn no_extent() -> (u32, u32) { (0, 0) }
+
+/// How many rows the sheet can have. One from a long CSV file may have more than others.
+pub fn Sheet.limit(s: Sheet) -> u32 { if s.rows.n <= XLSX_ROWS.to_u64() { XLSX_ROWS } else { std.num.min(s.rows.n + 100_000, MAX_ROWS.to_u64()).to_u32() } }

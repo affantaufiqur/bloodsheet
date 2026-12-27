@@ -1,0 +1,454 @@
+/// Typing into cells: the text view over a cell, references by mouse and arrow keys, and the
+/// offers of functions.
+namespace bloodsheet
+
+/// Work that waits until the state is closed, because macOS calls back while it goes on.
+pub enum Job {
+    Open
+    OpenPaths { paths: Vec<str> }
+    Save { doc: u64, then: Then }
+    SaveAs { doc: u64, then: Then }
+    Close { doc: u64 }
+    Quit
+    Say { title: str, text: str }
+    RenameSheet { doc: u64 }
+    DeleteSheet { doc: u64 }
+    Ask { doc: u64, what: Question }
+    Menu { doc: u64, what: MenuKind, at: Point }
+    ColorPanel
+    GoTo { doc: u64 }
+    Recover
+}
+
+@derive(Copy)
+pub enum Then { Nothing, Close, Quit }
+@derive(Copy)
+pub enum Question { Format, Width, Height }
+@derive(Copy)
+pub enum MenuKind { Formats, TextColor, Fill, Borders, Cells, Rows, Cols, Tab, Filter { col: u32 } }
+
+pub struct App {
+    pub desk: Desk = Desk {}
+    pub wins: Vec<Win> = []
+    pub ink: Ink = Ink {}
+    pub controller: Obj
+    pub grid_class: Obj
+    pub name_class: Obj
+    pub jobs: Vec<Job> = []
+    pub clip: Option<Clip> = .None
+    /// The count of the clipboard's changes at the time of the last copy.
+    pub clip_mark: i64 = 0
+    pub listener: Option<Obj> = .None
+    pub calls: Vec<Obj> = []
+    pub currency: str = "$$"
+    /// The color panel changes the fill, not the text.
+    pub picks_fill: bool = false
+    pub corner: Point = Point { x: 0.0, y: 0.0 }
+    pub self_: Ref
+    /// How far a pinch has come since the last step of the zoom.
+    pub pinch: f64 = 0.0
+    /// A dialog is open: the next ones wait.
+    pub busy: bool = false
+    pub quitting: bool = false
+    /// With BLOODSHEET_TIMES set, how long each part takes goes to the standard error output.
+    pub times: bool = false
+    /// Documents whose changes go away at the end.
+    pub lost: Vec<u64> = []
+    /// The last change of the color panel: the next one takes its place.
+    pub panel_doc: u64 = 0
+    pub panel_rev: u64 = 0
+    /// Where the menu of a filter opens again after a choice.
+    pub filter_at: Point = Point { x: 0.0, y: 0.0 }
+    pub ticks: u64 = 0
+    pub filter_col: u32 = 0
+    /// Documents that lose something as CSV, and whose owner knows.
+    pub plain_ok: Vec<u64> = []
+    /// Copies for the case of a crash: document and the revision that each has.
+    pub rescued: Vec<(u64, u64)> = []
+    pub waits: bool = false
+}
+
+pub fn App.of_view(a: App, view: Obj) -> Option<u64> {
+    for i in 0..a.wins.len() { if a.wins[i].view == view || a.wins[i].window == view || a.wins[i].editor == view || a.wins[i].name == view || a.wins[i].find == view || a.wins[i].change == view { return .Some(i) } }
+    .None
+}
+
+pub fn App.of_doc(a: App, doc: u64) -> Option<u64> {
+    for i in 0..a.wins.len() { if a.wins[i].doc == doc { return .Some(i) } }
+    .None
+}
+
+/// The place of a window's document. Each window has one.
+pub fn App.doc(a: App, i: u64) -> u64 { a.desk.index(a.wins[i].doc) ?? 0 }
+
+pub fn App.redraw(a: App, i: u64) needs { Mac } { AppKit.redraw(a.wins[i].view, true) }
+
+/// Whether a reference may come at a place in a formula.
+pub fn takes_ref(text: str, caret: u64) -> bool {
+    if !text.starts_with("=") || caret == 0 { return false }
+    let i = std.num.min(caret, text.len())
+    while i > 0 {
+        i -= 1
+        let c = text.byte(i)
+        if c == ' ' || c == '\n' { continue }
+        for x in b"=+-*/^&(,;<>:{" { if x == c { return true } }
+        return false
+    }
+    false
+}
+
+/// Starts to edit the cell in use.
+pub fn App.begin(mut a: App, i: u64, bar: bool, typed: bool) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    if a.wins[i].edit is .Some(e) {
+        if e.bar != bar {
+            if a.wins[i].edit is .Some(x) { let _ = x }
+            a.set_bar(i, bar)
+        }
+        return
+    }
+    let (r, c) = (a.wins[i].look.r, a.wins[i].look.c)
+    let si = a.desk.docs[d].book.active
+    let text = if typed { "" } else { a.desk.docs[d].book.input_at(si, r, c) }
+    let sheet = a.desk.docs[d].book.sheets[si].id
+    a.wins[i].measure(a.desk.docs[d].book)
+    a.wins[i].reveal(a.desk.docs[d].book.sheets[si], r, c)
+    a.wins[i].edit = .Some(Edit { sheet, r, c, bar, typed, text: text.clone(), caret: text.len() })
+    a.wins[i].marked = .None
+    a.wins[i].note = ""
+    let ed = a.wins[i].editor
+    AppKit.set_text(ed, ns(text))
+    if AppKit.undo_manager(ed) is .Some(m) { AppKit.forget_undo(m) }
+    AppKit.select(ed, Range { at: units_at(text, text.len()), len: 0 })
+    a.place(i)
+    let _ = AppKit.focus(a.wins[i].window, .Some(ed))
+    a.redraw(i)
+}
+
+priv fn App.set_bar(mut a: App, i: u64, bar: bool) needs { Mac, std.Unsafe } {
+    if std.mem.take(mut a.wins[i].edit) is .Some(e) {
+        a.wins[i].edit = .Some(Edit { bar, typed: false, sheet: e.sheet, r: e.r, c: e.c, text: e.text.clone(), caret: e.caret, point: e.point, point_area: e.point_area })
+    }
+    a.place(i)
+    let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].editor))
+    a.redraw(i)
+}
+
+/// Puts the text view where the text is: over the cell, or in the bar.
+pub fn App.place(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let ed = a.wins[i].editor
+    let (bar, sheet, r, c, text) = match a.wins[i].edit {
+        .Some(e) => (e.bar, e.sheet, e.r, e.c, e.text.clone())
+        .None => {
+            AppKit.set_hidden(ed, true)
+            return
+        }
+    }
+    a.wins[i].measure(a.desk.docs[d].book)
+    let b = a.desk.docs[d].book
+    let s = b.sheets[b.active]
+    let p = paint(is_dark(a.wins[i].view))
+    AppKit.set_background(ed, rgb_color(p.paper))
+    AppKit.set_text_color(ed, rgb_color(p.text))
+    AppKit.set_caret(ed, rgb_color(p.accent))
+    let frame = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if bar || s.id != sheet {
+        let f = a.ink.face(false, false, TEXT)
+        AppKit.set_font(ed, a.ink.faces[f].font)
+        let lines = std.num.min(text.count("\n") + 1, 8).to_f64()
+        frame = Rect { x: NAME_W + 30.0, y: TOOL_H + 1.0, w: std.f64.max(a.wins[i].w - NAME_W - 40.0, 60.0), h: std.f64.max(BAR_H - 2.0, lines * a.ink.faces[f].height() + 12.0) }
+        AppKit.set_inset(ed, Point { x: 4.0, y: 6.0 })
+    } else {
+        let st = b.style_of(s.style(r, c))
+        let f = a.ink.face_of(b, st, a.wins[i].zoom)
+        AppKit.set_font(ed, a.ink.faces[f].font)
+        let q = a.wins[i].box_of(s, s.merged(r, c))
+        let g = a.wins[i].grid()
+        let k = a.ink.set(text, f, 0.0)
+        let limit = std.f64.max(g.x + g.w - q.x - 4.0, 60.0)
+        let need = a.ink.settings[k].w + 20.0
+        let wide = std.f64.min(std.f64.max(q.w - 1.0, need), std.f64.max(limit, q.w - 1.0))
+        let lines = a.ink.settings[k].lines.len().to_f64()
+        if need > wide { lines = a.ink.settings[a.ink.set(text, f, wide - 12.0)].lines.len().to_f64() }
+        let lh = a.ink.faces[f].height()
+        let pad = std.f64.max(std.f64.round((q.h - 1.0 - lh) / 2.0), 1.0)
+        if q.h > lh + 12.0 && lines < 2.0 && st.valign != 1 { pad = if st.valign == 2 { 2.0 } else { std.f64.max(q.h - lh - 4.0, 1.0) } }
+        frame = Rect { x: q.x, y: q.y, w: wide, h: std.f64.min(std.f64.max(q.h - 1.0, lines * lh + pad * 2.0), std.f64.max(g.y + g.h - q.y, 21.0)) }
+        AppKit.set_inset(ed, Point { x: std.f64.round(5.0 * a.wins[i].zoom), y: pad })
+    }
+    AppKit.set_view_frame(ed, frame)
+    AppKit.set_hidden(ed, false)
+}
+
+pub fn is_dark(view: Obj) -> bool needs { Mac, std.Unsafe } { read_ns(AppKit.name(AppKit.appearance(view))).contains("Dark") }
+
+/// The text view has another text now.
+pub fn App.typed(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let ed = a.wins[i].editor
+    let text = read_ns(AppKit.text(ed)).replace("\r\n", "\n").replace("\r", "\n")
+    let caret = byte_at(text, AppKit.selection(ed).at)
+    let offers = if AppKit.composing(ed) { [] } else { offers_for(text, caret) }
+    if mut_edit(mut a.wins[i], text, caret, offers) {
+        a.place(i)
+        a.redraw(i)
+    }
+}
+
+priv fn mut_edit(mut w: Win, text: str, caret: u64, offers: Vec<u64>) -> bool {
+    let .Some(e) = std.mem.take(mut w.edit) else { return false }
+    w.edit = .Some(Edit { text: text.clone(), caret, offers: offers.clone(), offer: 0, point: .None, sheet: e.sheet, r: e.r, c: e.c, bar: e.bar, typed: e.typed, point_area: e.point_area })
+    true
+}
+
+priv const USUAL: [str; 18] = ["SUM", "AVERAGE", "COUNT", "COUNTA", "COUNTIF", "IF", "IFERROR", "MAX", "MIN", "ROUND", "SUMIF", "SUMIFS", "VLOOKUP", "XLOOKUP", "TODAY", "LEFT", "TEXT", "DATE"]
+
+/// Functions whose names start with the word before the caret.
+pub fn offers_for(text: str, caret: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !text.starts_with("=") || caret < 2 { return out }
+    let from = caret
+    while from > 1 && (std.text.is_ascii_alnum(text.byte(from - 1)) || text.byte(from - 1) == '.') { from -= 1 }
+    if from == caret || !std.text.is_ascii_alpha(text.byte(from)) || (caret < text.len() && std.text.is_ascii_alnum(text.byte(caret))) { return out }
+    if !takes_ref(text, from) { return out }
+    let word = std.text.upper(cut(text, from, caret))
+    // Those that people use most come first.
+    for name in USUAL { if name.starts_with(word) && find_function(name) is .Some(i) { out.push(i) } }
+    for i in 0..FUNCTIONS.len() {
+        if out.len() >= 8 { break }
+        if !FUNCTIONS[i].name.starts_with(word) { continue }
+        let there = false
+        for x in out { if x == i { there = true } }
+        if !there { out.push(i) }
+    }
+    while out.len() > 8 { let _ = out.try_pop() }
+    // A whole name needs no help, unless longer ones go on from it.
+    if out.len() == 1 && FUNCTIONS[out[0]].name == word { out.clear() }
+    out
+}
+
+/// Replaces a part of the typed text, in bytes, as if by typing.
+priv fn App.put(mut a: App, i: u64, from: u64, to: u64, by: str) needs { Mac, std.Unsafe } {
+    let .Some(e) = a.wins[i].edit else { return }
+    let text = e.text.clone()
+    let ed = a.wins[i].editor
+    let u0 = units_at(text, from)
+    AppKit.insert(ed, ns(by), Range { at: u0, len: units_at(text, to) - u0 })
+    let new = "${text[0..from]}${by}${text[to..]}"
+    let caret = from + by.len()
+    AppKit.select(ed, Range { at: units_at(new, caret), len: 0 })
+    let _ = mut_edit(mut a.wins[i], new, caret, [])
+}
+
+/// Takes the function that is chosen in the list.
+pub fn App.accept(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let .Some(e) = a.wins[i].edit else { return }
+    if e.offers.is_empty() { return }
+    let name = FUNCTIONS[e.offers[e.offer]].name.clone()
+    let caret = e.caret
+    let from = caret
+    while from > 1 && (std.text.is_ascii_alnum(e.text.byte(from - 1)) || e.text.byte(from - 1) == '.') { from -= 1 }
+    let open = caret < e.text.len() && e.text.byte(caret) == '('
+    a.put(i, from, caret, if open { name } else { "${name}(" })
+    a.place(i)
+    a.redraw(i)
+}
+
+pub fn App.choose(mut a: App, i: u64, by: i64) needs { Mac } {
+    if std.mem.take(mut a.wins[i].edit) is .Some(e) {
+        let n = e.offers.len().to_i64()
+        let at = if n == 0 { 0 } else { (e.offer.to_i64() + by + n) % n }
+        a.wins[i].edit = .Some(Edit { offer: at.to_u64(), offers: e.offers.clone(), text: e.text.clone(), caret: e.caret, sheet: e.sheet, r: e.r, c: e.c, bar: e.bar, typed: e.typed, point: e.point, point_area: e.point_area })
+    }
+    a.redraw(i)
+}
+
+pub fn App.no_offers(mut a: App, i: u64) needs { Mac } {
+    let had = if a.wins[i].edit is .Some(e) { (e.text.clone(), e.caret) } else { return }
+    let _ = mut_edit(mut a.wins[i], had.0, had.1, [])
+    a.redraw(i)
+}
+
+/// Writes a reference to cells into the formula, or changes the one that was pointed at last.
+pub fn App.point(mut a: App, i: u64, area: Area, fresh: bool) needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let .Some(e) = a.wins[i].edit else { return }
+    let b = a.desk.docs[d].book
+    let s = b.sheets[b.active]
+    let name = s.around(area).name()
+    if s.merged(area.r0, area.c0) == s.around(area) { name = cell_name(area.r0, area.c0) }
+    let text = if s.id == e.sheet { name } else { "${quote_sheet(s.name)}!${name}" }
+    let (from, to) = (e.caret, e.caret)
+    if e.point is .Some(p) && !fresh { from = p.0; to = p.1 }
+    a.put(i, from, to, text)
+    if std.mem.take(mut a.wins[i].edit) is .Some(x) {
+        a.wins[i].edit = .Some(Edit { point: .Some((from, from + text.len())), point_area: area, text: x.text.clone(), caret: x.caret, sheet: x.sheet, r: x.r, c: x.c, bar: x.bar, typed: x.typed })
+    }
+    a.place(i)
+    let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].editor))
+    a.redraw(i)
+}
+
+/// Whether a click on a cell now writes a reference.
+pub fn App.points(a: App, i: u64) -> bool {
+    if a.wins[i].edit is .Some(e) { e.point is .Some(_) || takes_ref(e.text, e.caret) } else { false }
+}
+
+/// An arrow key in a formula. It answers false if the key is for something else.
+pub fn App.point_by(mut a: App, i: u64, dr: i64, dc: i64, grow: bool) -> bool needs { Mac, std.Unsafe } {
+    let .Some(e) = a.wins[i].edit else { return false }
+    if !e.typed && e.point is .None { return false }
+    if !a.points(i) { return false }
+    let from = if e.point is .Some(_) { e.point_area } else { Area.cell(e.r, e.c) }
+    let had = e.point is .Some(_)
+    let rows = a.desk.docs[a.doc(i)].book.sheets[a.desk.docs[a.doc(i)].book.active].limit()
+    let (r, c) = if grow && had { (step(from.r1, dr, rows), step(from.c1, dc, MAX_COLS)) } else { (step(from.r0, dr, rows), step(from.c0, dc, MAX_COLS)) }
+    a.point(i, if grow && had { Area.of(from.r0, from.c0, r, c) } else { Area.cell(r, c) }, !had)
+    let d = a.doc(i)
+    let si = a.desk.docs[d].book.active
+    a.wins[i].reveal(a.desk.docs[d].book.sheets[si], r, c)
+    a.place(i)
+    true
+}
+
+pub fn step(i: u32, by: i64, count: u32) -> u32 { std.num.min(std.num.max(i.to_i64() + by, 0), count.to_i64() - 1).to_u32() }
+
+/// Makes the reference at the caret fixed: `A1`, `$A$1`, `A$1`, `$A1`.
+pub fn App.fix_ref(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let .Some(e) = a.wins[i].edit else { return }
+    if !e.text.starts_with("=") { return }
+    let src = cut(e.text, 1, e.text.len())
+    for t in tokens(src) {
+        if !(t.kind is .Ref) || e.caret < t.from + 1 || e.caret > t.to + 1 { continue }
+        let cells = cut(src, t.cells, t.to)
+        a.put(i, t.cells + 1, t.to + 1, next_fix(cells))
+        a.place(i)
+        a.redraw(i)
+        return
+    }
+}
+
+pub fn next_fix(cells: str) -> str {
+    let parts: Vec<str> = []
+    let mode: u64 = 9
+    for p in cells.split(":") {
+        let .Some(c) = scan_corner(p, 0) else { return cells.clone() }
+        if mode == 9 { mode = if c.row < 0 || c.col < 0 { if c.row_fixed || c.col_fixed { 0 } else { 1 } } else if !c.col_fixed && !c.row_fixed { 1 } else if c.col_fixed && c.row_fixed { 2 } else if c.row_fixed { 3 } else { 0 } }
+        let col = if c.col < 0 { "" } else { "${if mode == 1 || mode == 3 { "$$" } else { "" }}${col_name(c.col.to_u32())}" }
+        let row = if c.row < 0 { "" } else { "${if mode == 1 || mode == 2 { "$$" } else { "" }}${c.row + 1}" }
+        parts.push("${col}${row}")
+    }
+    std.text.join(parts, ":")
+}
+
+/// Puts the typed text in its cell. It answers false if the text cannot stay as it is.
+pub fn App.finish(mut a: App, i: u64) -> bool needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let .Some(e) = a.wins[i].edit else { return true }
+    let d = a.doc(i)
+    let (r, c, text, sheet) = (e.r, e.c, e.text.clone(), e.sheet)
+    let .Some(si) = a.desk.docs[d].book.index(sheet) else {
+        a.leave(i)
+        return true
+    }
+    a.desk.docs[d].book.active = si
+    if text != a.desk.docs[d].book.input_at(si, r, c) {
+        let since = a.desk.docs[d].book.undo.len()
+        let why = a.desk.docs[d].book.enter(si, [Entry { r, c, text: text.clone() }], "Typing")
+        if why is .Some(_) && text.starts_with("=") {
+            // The last brackets are easy to forget.
+            let open = 0i64
+            for t in tokens(cut(text, 1, text.len())) { if t.kind is .Open { open += 1 } else if t.kind is .Close { open -= 1 } }
+            if open > 0 && open < 20 { why = a.desk.docs[d].book.enter(si, [Entry { r, c, text: "${text}${")".repeat(open.to_u64())}" }], "Typing") }
+        }
+        if why is .Some(x) {
+            a.jobs.push(.Say { title: "This formula does not work yet.", text: x })
+            return false
+        }
+        let st = a.desk.docs[d].book.style_of(a.desk.docs[d].book.sheets[si].style(r, c))
+        if text.contains("\n") && !st.wrap {
+            a.desk.docs[d].book.restyle(si, [Area.cell(r, c)], "Typing") { x => x.wrap = true }
+            st.wrap = true
+        }
+        if st.wrap { a.fit_rows(i, si, r, r, false) }
+        a.desk.docs[d].book.fuse(since, "Typing")
+    }
+    a.leave(i)
+    true
+}
+
+/// Stops to edit.
+pub fn App.leave(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    if a.wins[i].edit is .Some(e) {
+        let d = a.doc(i)
+        if a.desk.docs[d].book.index(e.sheet) is .Some(si) { a.desk.docs[d].book.active = si }
+    }
+    a.wins[i].edit = .None
+    AppKit.set_hidden(a.wins[i].editor, true)
+    let _ = AppKit.focus(a.wins[i].window, .Some(a.wins[i].view))
+}
+
+/// Makes rows as high as their texts need. With `grow`, only those that have the usual height.
+pub fn App.fit_rows(mut a: App, i: u64, si: u64, from: u32, to: u32, grow: bool) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    let d = a.doc(i)
+    let last = std.num.min(to.to_u64() + 1, a.desk.docs[d].book.sheets[si].rows.len()).to_u32()
+    for r in from..last {
+        let need: f64 = 0.0
+        let b = a.desk.docs[d].book
+        let s = b.sheets[si]
+        let old = s.row_look(r.to_u64()).h
+        if grow && old > 0.0 { continue }
+        let line = s.line(r.to_u64(), 0, s.row_len(s.row_at(r.to_u64())))
+        for c in 0..line.len().to_u32() {
+            let x = line[c.to_u64()]
+            if x.v is .Empty || !s.merged(r, c).is_cell() { continue }
+            let st = b.style_of(x.s)
+            let f = a.ink.face_of(b, st, 1.0)
+            let w = if c.to_u64() < s.cols.len() && s.cols[c.to_u64()].w > 0.0 { s.cols[c.to_u64()].w } else { s.col_w }
+            let k = a.ink.set(b.shown(x.v, x.s).text, f, if st.wrap && x.v is .Text(_) { std.f64.max(w.to_f64() - 10.0, 8.0) } else { 0.0 })
+            need = std.f64.max(need, a.ink.settings[k].lines.len().to_f64() * a.ink.faces[f].height() + 5.0)
+        }
+        let usual = s.row_h.to_f64()
+        // One line in the usual size has room enough.
+        let h = if need > usual + 3.0 { std.f64.min(need, 800.0).to_f32() } else { 0.0 }
+        if h != old { a.desk.docs[d].book.set_rows(si, r, r, "Row Height") { x => x.h = h } }
+    }
+}
+
+/// The width that shows all of a column.
+pub fn App.col_need(mut a: App, i: u64, si: u64, c: u32) -> f64 needs { Mac, std.Unsafe } {
+    let d = a.doc(i)
+    let b = a.desk.docs[d].book
+    let s = b.sheets[si]
+    let need: f64 = 0.0
+    // Of a very long column, the first rows and those in view say enough.
+    let n = std.num.min(s.rows.len(), 20_000)
+    for r in 0..n {
+        if s.hides(r) { continue }
+        let .Some(x) = s.cell(r.to_u32(), c) else { continue }
+        if x.v is .Empty || !s.merged(r.to_u32(), c).is_cell() { continue }
+        let st = b.style_of(x.s)
+        let shown = b.shown(x.v, x.s).text
+        if st.wrap && shown.len() > 40 { continue }
+        let f = a.ink.face_of(b, st, 1.0)
+        // Setting each text takes time: short ones cannot be the widest.
+        if shown.len().to_f64() * a.ink.faces[f].size * 1.1 < need { continue }
+        let w = if shown.contains("\n") { a.ink.settings[a.ink.set(shown, f, 0.0)].w } else { a.ink.width(shown, f) }
+        if s.filter is .Some(q) { if q.r0.to_u64() == r && q.has(q.r0, c) { w += 20.0 } }
+        need = std.f64.max(need, w)
+        a.ink.tidy()
+    }
+    if need == 0.0 { s.col_w.to_f64() } else { std.f64.min(std.f64.ceil(need) + 12.0, 600.0) }
+}
+
+/// The caret is at another place, by a click or a key.
+pub fn App.caret_moved(mut a: App, i: u64) needs { Mac, std.Unsafe } {
+    let had = if a.wins[i].edit is .Some(e) { (e.text.clone(), e.caret) } else { return }
+    let ed = a.wins[i].editor
+    let text = read_ns(AppKit.text(ed)).replace("\r\n", "\n").replace("\r", "\n")
+    // While typing, the news of the text comes right after this.
+    if text != had.0 { return }
+    let caret = byte_at(text, AppKit.selection(ed).at)
+    if caret == had.1 { return }
+    let _ = mut_edit(mut a.wins[i], text, caret, [])
+    a.redraw(i)
+}

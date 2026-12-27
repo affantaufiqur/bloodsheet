@@ -1,0 +1,37 @@
+namespace bloodsheet
+
+priv fn shows(code: str, v: f64) -> str { NumFmt.parse(code).number(v).text }
+
+test "numbers in common formats" {
+    assert shows("#,##0.00", 1234567.891) == "1,234,567.89"
+    assert shows("$$#,##0.00", -5.0) == "-$$5.00"
+    assert shows("0%", 0.256) == "26%"
+    assert shows("0.0%", 0.2563) == "25.6%"
+    assert shows("#,##0_);(#,##0)", -1200.0) == "(1,200)"
+    assert shows("0.00", 1.005) == "1.01" && shows("0.00", -0.001) == "0.00"
+    assert shows("000", 7.0) == "007" && shows("#.##", 0.5) == ".5"
+    assert shows("0.00E+00", 12345.0) == "1.23E+04"
+    assert shows(r#"0.0,,"M""#, 2_500_000.0) == "2.5M"
+    assert shows("[Red]0;[Blue]-0", -3.0) == "-3" && NumFmt.parse("[Red]0;[Blue]-0").number(-3.0).color == 0xff1565c0
+}
+
+test "numbers without a format" {
+    assert general(0.1 + 0.2) == "0.3" && general(1234567.0) == "1234567" && general(-0.5) == "-0.5"
+    assert general(1e20) == "1E+20" && general(1.0 / 3.0) == "0.333333333" && general(123456789012.0) == "1.23457E+11"
+    assert exact(0.1) == "0.1" && exact(1.0 / 3.0) == "0.3333333333333333" && exact(100.0) == "100"
+}
+
+test "dates and times" {
+    assert serial_of(2026, 12, 27) == 46383.0 && serial_of(1900, 1, 1) == 1.0 && serial_of(1900, 3, 1) == 61.0
+    assert shows("yyyy-mm-dd", 46383.0) == "2026-12-27"
+    assert shows("dddd, mmmm d, yyyy", 46383.0) == "Sunday, December 27, 2026"
+    assert shows("m/d/yy h:mm AM/PM", 46383.75) == "12/27/26 6:00 PM"
+    assert shows("[h]:mm:ss", 1.5) == "36:00:00" && shows("mm:ss.0", 0.5 / 86400.0) == "00:00.5"
+    assert date_of(days_from(2024, 2, 30)) == Date { y: 2024, m: 3, d: 1 }
+}
+
+test "strange formats and numbers do not stop the app" {
+    for code in ["*é", "?,*é/*.;", ";ym_m*é/", "_日0.0", "\\é0"] { assert NumFmt.parse(code).number(12.5).text.len() < 100 }
+    assert NumFmt.parse("0.00%").number(1.7e308).text == "#NUM!"
+    let _ = NumFmt.parse("0.00E+00").number(4.9e-324).text
+}

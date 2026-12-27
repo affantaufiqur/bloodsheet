@@ -1,0 +1,15 @@
+namespace bloodsheet
+
+test "names of columns and cells" {
+    assert col_name(0) == "A" && col_name(25) == "Z" && col_name(26) == "AA" && col_name(701) == "ZZ" && col_name(702) == "AAA"
+    assert col_name(MAX_COLS - 1) == "XFD"
+    assert Area.of(4, 3, 1, 1).name() == "B2:D5"
+}
+
+test "reads blocks as people write them" {
+    assert parse_area("c200") == .Some(Area.cell(199, 2))
+    assert parse_area(" $$A$$1:D9 ") == .Some(Area.of(0, 0, 8, 3))
+    assert parse_area("B:C") == .Some(Area.of(0, 1, MAX_ROWS - 1, 2))
+    assert parse_area("3:2") == .Some(Area.of(1, 0, 2, MAX_COLS - 1))
+    assert parse_area("A0").is_none() && parse_area("A").is_none() && parse_area("hello world").is_none() && parse_area("XFE1").is_none()
+}

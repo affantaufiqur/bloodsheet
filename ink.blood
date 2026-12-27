@@ -1,0 +1,188 @@
+/// Fonts, lines of text, and simple shapes.
+namespace bloodsheet
+
+/// A font at a size, with what Core Text needs to set text in it.
+pub struct Face { pub bold: bool, pub italic: bool, pub size: f64, pub font: Obj, pub attrs: Obj, pub up: f64, pub down: f64 }
+
+/// Text that is ready to draw.
+pub struct Setting { pub lines: Vec<(Obj, f64)>, pub w: f64 }
+
+/// Keeps the fonts and the texts that were drawn last: a grid draws the same ones again and again.
+pub struct Ink { pub faces: Vec<Face> = [], pub places: Map<str, u64> = Map.new(), pub settings: Vec<Setting> = [] }
+
+pub fn Face.height(f: Face) -> f64 { std.f64.ceil(f.up + f.down) }
+
+/// The usual size of text in cells, in points.
+pub const TEXT: f64 = 13.0
+
+pub fn Ink.face(mut k: Ink, bold: bool, italic: bool, size: f64) -> u64 needs { Mac, std.Unsafe } {
+    for i in 0..k.faces.len() { if k.faces[i].bold == bold && k.faces[i].italic == italic && k.faces[i].size == size { return i } }
+    let f = AppKit.digits(AppKit.font_class(), size, if bold { 0.4 } else { 0.0 })
+    if italic { f = AppKit.with_trait(AppKit.font_manager(AppKit.font_manager_class()), f, 1) }
+    let attrs = Foundation.new(Foundation.dict_class())
+    Foundation.put(attrs, f, Graphics.font_name().read())
+    Foundation.put(attrs, Foundation.number_bool(Foundation.number_class(), true), Graphics.from_context().read())
+    k.faces.push(Face { bold, italic, size, font: Foundation.retain(f), attrs, up: AppKit.ascent(f), down: 0.0 - AppKit.descent(f) })
+    k.faces.len() - 1
+}
+
+/// Sets a text, in lines of a width if `wrap` is more than 0. The answer is its place in `settings`.
+pub fn Ink.set(mut k: Ink, text: str, face: u64, wrap: f64) -> u64 needs { Mac, std.Unsafe } {
+    let key = "${face} ${wrap.to_i64()} ${text}"
+    if k.places.lookup(key) is .Some(i) { return i }
+    let out = Setting { lines: [], w: 0.0 }
+    let attrs = k.faces[face].attrs
+    if wrap <= 0.0 && !text.contains("\n") { set_line(text, attrs, mut out) } else {
+        for part in text.split("\n") {
+            let p = if part.ends_with("\r") { cut(part, 0, part.len() - 1) } else { part.clone() }
+            if wrap <= 0.0 || p.is_empty() {
+                set_line(p, attrs, mut out)
+                continue
+            }
+            let s = Foundation.rich_init(Foundation.alloc(Foundation.rich_class()), ns(p), attrs)
+            let t = Graphics.setter_new(s)
+            let (at, end) = (0i64, units_at(p, p.len()).to_i64())
+            while at < end && out.lines.len() < 200 {
+                let n = std.num.max(Graphics.setter_break(t, at, wrap), 1)
+                let line = Graphics.setter_line(t, Range { at: at.to_u64(), len: n.to_u64() })
+                let w = Graphics.line_measure(line, 0, 0, 0)
+                out.w = std.f64.max(out.w, w)
+                out.lines.push((line, w))
+                at += n
+            }
+            Graphics.release(t)
+            Foundation.release(s)
+        }
+    }
+    k.settings.push(move out)
+    let i = k.settings.len() - 1
+    k.places.put(key, i)
+    i
+}
+
+priv fn set_line(text: str, attrs: Obj, mut out: Setting) needs { Mac, std.Unsafe } {
+    // A cell can hold a whole book. What nobody can see is not worth setting.
+    let shown = if text.len() > 4000 { cut(text, 0, byte_at(text, 4000)) } else { text.clone() }
+    let s = Foundation.rich_init(Foundation.alloc(Foundation.rich_class()), ns(shown), attrs)
+    let line = Graphics.line_new(s)
+    Foundation.release(s)
+    let w = Graphics.line_measure(line, 0, 0, 0)
+    out.w = std.f64.max(out.w, w)
+    out.lines.push((line, w))
+}
+
+/// Forgets the texts when there are many.
+pub fn Ink.tidy(mut k: Ink) needs { Mac } {
+    if k.settings.len() < 6000 { return }
+    for s in k.settings { for l in s.lines { Graphics.release(l.0) } }
+    k.settings.clear()
+    k.places = Map.new()
+}
+
+pub fn Ink.width(mut k: Ink, text: str, face: u64) -> f64 needs { Mac, std.Unsafe } { let i = k.set(text, face, 0.0); k.settings[i].w }
+
+// Colors
+
+pub struct Paint {
+    pub dark: bool
+    pub paper: u32
+    pub line: u32
+    pub head: u32
+    pub head_text: u32
+    pub head_on: u32
+    pub head_on_text: u32
+    pub edge: u32
+    pub accent: u32
+    pub text: u32
+    pub dim: u32
+    pub bad: u32
+}
+
+/// The colors of the window. Those of cells come from the file.
+pub fn paint(dark: bool) -> Paint {
+    if dark {
+        Paint { dark, paper: 0x1e1f1e, line: 0x323432, head: 0x282a28, head_text: 0x9da29d, head_on: 0x2c4a36, head_on_text: 0x9fe0b1, edge: 0x3d403d, accent: 0x52b26d, text: 0xe8eae8, dim: 0x8e938e, bad: 0xff7b72 }
+    } else {
+        Paint { dark, paper: 0xffffff, line: 0xe6e8e6, head: 0xf6f7f6, head_text: 0x6a6f6a, head_on: 0xdcefe2, head_on_text: 0x23713a, edge: 0xd5d8d5, accent: 0x3e9b55, text: 0x1d1f1d, dim: 0x7c817c, bad: 0xc4302b }
+    }
+}
+
+/// How light a color looks, from 0 to 1.
+pub fn light_of(c: u32) -> f64 {
+    let (r, g, b) = parts_of(c)
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// The color of text that can be read on a fill.
+pub fn Paint.text_on(p: Paint, color: u32, fill: u32) -> u32 {
+    if fill != 0 {
+        if color != 0 { return color }
+        return if light_of(fill) > 0.55 { 0x1d1f1d } else { 0xffffff }
+    }
+    if color == 0 { return p.text }
+    // A file made for white paper has dark texts.
+    let l = light_of(color)
+    if p.dark && l < 0.45 {
+        if l < 0.08 { return p.text }
+        return mix(color, 0xffffff, 0.45)
+    }
+    if !p.dark && l > 0.97 { return p.dim }
+    color
+}
+
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let (r, g, bl) = parts_of(a)
+    let (x, y, z) = parts_of(b)
+    let one = byte_of(r + (x - r) * t) << 16
+    one | byte_of(g + (y - g) * t) << 8 | byte_of(bl + (z - bl) * t)
+}
+
+pub fn byte_of(v: f64) -> u32 { std.f64.round(std.f64.min(std.f64.max(v, 0.0), 1.0) * 255.0).to_u32() }
+
+// Shapes
+
+pub fn ink_color(c: Obj, color: u32, alpha: f64) needs { Mac } {
+    let (r, g, b) = parts_of(color)
+    Graphics.color(c, r, g, b, alpha)
+}
+
+pub fn fill_box(c: Obj, x: f64, y: f64, w: f64, h: f64, color: u32, alpha: f64) needs { Mac } {
+    if w <= 0.0 || h <= 0.0 { return }
+    ink_color(c, color, alpha)
+    Graphics.fill(c, Rect { x, y, w, h })
+}
+
+pub fn fill_round(c: Obj, x: f64, y: f64, w: f64, h: f64, radius: f64, color: u32, alpha: f64) needs { Mac } {
+    if w <= 0.0 || h <= 0.0 { return }
+    let r = std.f64.min(radius, std.f64.min(w, h) / 2.0)
+    let p = Graphics.round_rect(Rect { x, y, w, h }, r, r, 0)
+    ink_color(c, color, alpha)
+    Graphics.begin(c)
+    Graphics.add_path(c, p)
+    Graphics.fill_path(c)
+    Graphics.release(p)
+}
+
+/// The outline of a box, inside of its edge.
+pub fn line_box(c: Obj, x: f64, y: f64, w: f64, h: f64, wide: f64, color: u32, alpha: f64) needs { Mac } {
+    if w <= 0.0 || h <= 0.0 { return }
+    let (r, g, b) = parts_of(color)
+    Graphics.line_color(c, r, g, b, alpha)
+    Graphics.line_width(c, wide)
+    Graphics.stroke(c, Rect { x: x + wide / 2.0, y: y + wide / 2.0, w: w - wide, h: h - wide })
+}
+
+/// Draws one line of a setting with its top at `y`.
+pub fn draw_line(c: Obj, line: Obj, face: Face, x: f64, y: f64) needs { Mac } {
+    Graphics.text_at(c, x, y + face.up)
+    Graphics.line_draw(line, c)
+}
+
+/// Draws a short text in one line, and answers with its width.
+pub fn Ink.say(mut k: Ink, c: Obj, text: str, face: u64, x: f64, y: f64, color: u32) -> f64 needs { Mac, std.Unsafe } {
+    let i = k.set(text, face, 0.0)
+    ink_color(c, color, 1.0)
+    if k.settings[i].lines.is_empty() { return 0.0 }
+    draw_line(c, k.settings[i].lines[0].0, k.faces[face], x, y)
+    k.settings[i].w
+}

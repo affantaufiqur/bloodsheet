@@ -1,0 +1,341 @@
+/// The list of rows of a sheet, in parts of about a thousand. Lines of a CSV file that nobody changed
+/// or moved need no entry of their own: a part of them notes where each 16th line starts, which takes
+/// a third of a byte for a row. Other rows take 16 bytes.
+namespace bloodsheet
+
+/// A row and where its cells are: in the text of the CSV file, in a block of packed cells, or, while
+/// it is in work, in a list of cells.
+/// `at` holds the kind of the place in its two highest bits, then whether there may be formulas.
+/// `look` is the place of its height and the like in `Sheet.looks`, from 1, and `HIDDEN_ROW`.
+@derive(Copy)
+pub struct Row { pub at: u64 = 0, pub len: u32 = 0, pub look: u32 = 0 }
+
+priv const HIDDEN_ROW: u32 = 0x8000_0000
+priv const KIND: u64 = 0xc000_0000_0000_0000
+priv const IN_TEXT: u64 = 0x4000_0000_0000_0000
+priv const IN_BLOCK: u64 = 0x8000_0000_0000_0000
+priv const IN_WORK: u64 = 0xc000_0000_0000_0000
+/// Set if a row in a block or in work may have formulas.
+priv const COUNTS: u64 = 0x2000_0000_0000_0000
+/// Set for a line whose only end of line is at its end, so that its place says all of it.
+priv const SIMPLE: u64 = 0x1000_0000_0000_0000
+/// The length of a simple line that nobody looked up yet, which would need a look at the text.
+priv const UNKNOWN: u32 = 0xffff_ffff
+priv const PLACE: u64 = 0x0fff_ffff_ffff_ffff
+
+priv const PART: u64 = 1024
+priv const STEP: u64 = 16
+
+/// Either `n` lines that follow each other in the text, with `marks` on some of their starts, or
+/// `lines` in any order, by their places in the text, or rows of their own in `own`.
+pub struct Lot { pub n: u64 = 0, pub marks: Vec<u64> = [], pub lines: Vec<u64> = [], pub own: Vec<Row> = [] }
+
+/// Whether the rows of a part have entries of their own.
+pub fn Lot.open(p: Lot) -> bool { p.marks.is_empty() && p.lines.is_empty() }
+
+pub struct Rows { parts: Vec<Lot> = [], starts: Vec<u64> = [], n: u64 = 0 }
+
+pub fn no_rows() -> Rows { Rows {} }
+
+pub fn Rows.len(x: Rows) -> u64 { x.n }
+
+/// How many empty rows a sheet gets to have this many.
+pub fn Rows.grow(mut x: Rows, to: u64) { while x.n < to { x.push(Row {}) } }
+
+pub fn Rows.push(mut x: Rows, r: Row) {
+    let k = x.parts.len()
+    if k == 0 || !x.parts[k - 1].open() || x.parts[k - 1].n >= PART {
+        x.starts.push(x.n)
+        x.parts.push(Lot {})
+        k += 1
+    }
+    x.parts[k - 1].own.push(r)
+    x.parts[k - 1].n += 1
+    x.n += 1
+}
+
+/// Adds the next line of the text. It is `simple` if its only end of line is at its end.
+pub fn Rows.push_line(mut x: Rows, at: u64, len: u32, simple: bool) {
+    let k = x.parts.len()
+    if !simple || k == 0 || x.parts[k - 1].n >= PART || x.parts[k - 1].marks.is_empty() {
+        if !simple {
+            x.push(Row { at: IN_TEXT | at, len })
+            return
+        }
+        x.starts.push(x.n)
+        x.parts.push(Lot { marks: Vec.with_capacity(PART / STEP) })
+        k += 1
+    }
+    if x.parts[k - 1].n % STEP == 0 { x.parts[k - 1].marks.push(at) }
+    x.parts[k - 1].n += 1
+    x.n += 1
+}
+
+/// Puts the rows of another list after these.
+pub fn Rows.append(mut x: Rows, move y: Rows) {
+    for at in y.starts { x.starts.push(x.n + at) }
+    x.n += y.n
+    for p in move y.parts { x.parts.push(move p) }
+}
+
+/// Finds the part that has a row.
+pub fn Rows.part_of(x: Rows, r: u64) -> u64 {
+    let n = x.parts.len()
+    // Most parts have the same size.
+    let k = std.num.min(r / PART, n - 1)
+    if x.starts[k] <= r {
+        if r < x.starts[k] + x.parts[k].n { return k }
+        if k + 1 < n && r >= x.starts[k + 1] && r < x.starts[k + 1] + x.parts[k + 1].n { return k + 1 }
+    }
+    let (lo, hi) = (0u64, n)
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if x.starts[mid] <= r { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Where the line of text that starts at `at` ends, without the end of line itself.
+priv fn line_end(t: str, at: u64) -> u64 {
+    let e = std.text.find_byte_in(t, at, t.len(), '\n')
+    if e > at && e < t.len() && t.byte(e - 1) == '\r' { e - 1 } else { e }
+}
+
+priv fn past_end(t: str, e: u64) -> u64 { if e < t.len() && t.byte(e) == '\r' { e + 2 } else { e + 1 } }
+
+priv fn text_row(at: u64, end: u64) -> Row { Row { at: IN_TEXT | SIMPLE | at, len: (end - at).to_u32() } }
+
+pub fn Sheet.row_at(s: Sheet, r: u64) -> Row {
+    if r >= s.rows.n { return Row {} }
+    let k = s.rows.part_of(r)
+    let p = s.rows.parts[k]
+    let i = r - s.rows.starts[k]
+    if p.open() { return s.full_row(p.own[i]) }
+    if !p.lines.is_empty() { return text_row(p.lines[i], line_end(s.text, p.lines[i])) }
+    let at = p.marks[i / STEP]
+    for _ in 0..i % STEP { at = std.text.find_byte_in(s.text, at, s.text.len(), '\n') + 1 }
+    text_row(at, line_end(s.text, at))
+}
+
+pub fn Sheet.full_row(s: Sheet, row: Row) -> Row { if row.len != UNKNOWN { row } else { Row { look: row.look, ..text_row(row.at & PLACE, line_end(s.text, row.at & PLACE)) } } }
+
+/// Gives the rows from `from` up to `to`, one after the other, until `f` says false.
+pub fn Sheet.each_row(s: Sheet, from: u64, to: u64, f: (u64, Row) -> bool) {
+    let to = std.num.min(to, s.rows.n)
+    if from >= to { return }
+    let r = from
+    let k = s.rows.part_of(r)
+    while r < to {
+        let p = s.rows.parts[k]
+        let i = r - s.rows.starts[k]
+        let n = std.num.min(p.n, i + to - r)
+        if p.open() {
+            while i < n {
+                if !f(r, s.full_row(p.own[i])) { return }
+                i += 1
+                r += 1
+            }
+        } else if !p.lines.is_empty() {
+            while i < n {
+                if !f(r, text_row(p.lines[i], line_end(s.text, p.lines[i]))) { return }
+                i += 1
+                r += 1
+            }
+        } else {
+            let at = p.marks[i / STEP]
+            for _ in 0..i % STEP { at = std.text.find_byte_in(s.text, at, s.text.len(), '\n') + 1 }
+            while i < n {
+                let e = line_end(s.text, at)
+                if !f(r, text_row(at, e)) { return }
+                at = past_end(s.text, e)
+                i += 1
+                r += 1
+            }
+        }
+        k += 1
+    }
+}
+
+/// Gives the rows of a part entries of their own, so that they can change.
+priv fn open_part(mut s: Sheet, k: u64) {
+    if s.rows.parts[k].open() { return }
+    let n = s.rows.parts[k].n
+    let own: Vec<Row> = Vec.with_capacity(n)
+    if s.rows.parts[k].lines.is_empty() {
+        let at = s.rows.parts[k].marks[0]
+        for _ in 0..n {
+            let e = line_end(s.text, at)
+            own.push(text_row(at, e))
+            at = past_end(s.text, e)
+        }
+    } else { for at in s.rows.parts[k].lines { own.push(Row { at: IN_TEXT | SIMPLE | at, len: UNKNOWN }) } }
+    s.rows.parts[k].lines = []
+    s.rows.parts[k].own = own
+    s.rows.parts[k].marks = []
+}
+
+priv fn put_row(mut s: Sheet, r: u64, row: Row) {
+    s.rows.grow(r + 1)
+    let k = s.rows.part_of(r)
+    open_part(mut s, k)
+    let i = r - s.rows.starts[k]
+    s.rows.parts[k].own[i] = row
+}
+
+/// Makes a part start with row `r`, and gives the place of that part.
+priv fn split_at(mut s: Sheet, r: u64) -> u64 {
+    if r >= s.rows.n { return s.rows.parts.len() }
+    let k = s.rows.part_of(r)
+    let i = r - s.rows.starts[k]
+    if i == 0 { return k }
+    open_part(mut s, k)
+    let rest = s.rows.parts[k].own.slice(i, s.rows.parts[k].n)
+    s.rows.parts[k].own.truncate(i)
+    s.rows.parts[k].n = i
+    let _ = try s.rows.parts.insert(k + 1, Lot { n: rest.len(), own: rest })
+    let _ = try s.rows.starts.insert(k + 1, r)
+    k + 1
+}
+
+pub fn Rows.count_again(mut x: Rows) {
+    x.starts.clear()
+    x.n = 0
+    for p in x.parts {
+        x.starts.push(x.n)
+        x.n += p.n
+    }
+}
+
+/// Replaces `count` rows from `at` on, and gives those that were there.
+priv fn splice_rows(mut s: Sheet, at: u64, count: u64, new: Rows) -> Rows {
+    s.rows.grow(at)
+    let a = split_at(mut s, at)
+    let b = split_at(mut s, std.num.min(at + count, s.rows.n))
+    // Few rows go into the part before them, so that parts stay few.
+    let old = std.mem.replace(mut s.rows.parts, [])
+    let gone = Rows {}
+    let i: u64 = 0
+    let join = a > 0 && a < old.len() && old[a - 1].open() && old[a - 1].n + new.n < PART * 2 && new.all_own()
+    for p in mut old {
+        if i == a && !join { for q in new.parts { s.rows.parts.push(q.clone()) } }
+        let q = std.mem.replace(mut p, Lot {})
+        if i >= a && i < b { gone.parts.push(q) } else {
+            if i + 1 == a && join {
+                for y in new.parts {
+                    q.own.append_copy(y.own)
+                    q.n += y.n
+                }
+            }
+            let last = s.rows.parts.len()
+            // Small neighbors become one again.
+            if i == b && last > 0 && q.open() && s.rows.parts[last - 1].open() && s.rows.parts[last - 1].n + q.n <= PART {
+                s.rows.parts[last - 1].own.append_copy(q.own)
+                s.rows.parts[last - 1].n += q.n
+            } else { s.rows.parts.push(q) }
+        }
+        i += 1
+    }
+    if a >= i && !join { for q in new.parts { s.rows.parts.push(q.clone()) } }
+    s.rows.count_again()
+    gone.count_again()
+    gone
+}
+
+pub fn Rows.all_own(x: Rows) -> bool {
+    for p in x.parts { if !p.open() { return false } }
+    true
+}
+
+/// Puts rows in another order: the new row `at + i` is the old row `at + order[i]`.
+priv fn reorder_rows(mut s: Sheet, at: u64, order: Vec<u32>) {
+    let n = order.len()
+    if n == 0 { return }
+    s.rows.grow(at + n)
+    let a = split_at(mut s, at)
+    let b = split_at(mut s, at + n)
+    // Lines of the text take one number each, others are in a list of their own.
+    let flat: Vec<u64> = Vec.with_capacity(n)
+    let others: Vec<Row> = []
+    s.each_line(at, at + n) { row =>
+        if row.at & (KIND | SIMPLE) == IN_TEXT | SIMPLE && row.look == 0 { flat.push(row.at) } else {
+            flat.push(others.len())
+            others.push(row)
+        }
+    }
+    let old = std.mem.replace(mut s.rows.parts, [])
+    let i: u64 = 0
+    let tail: Vec<Lot> = []
+    for p in move old {
+        if i < a { s.rows.parts.push(move p) } else if i >= b { tail.push(move p) }
+        i += 1
+    }
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + PART, n)
+        let plain_ = true
+        for k in from..to { if flat[order[k].to_u64()] & IN_TEXT == 0 { plain_ = false } }
+        let p = Lot { n: to - from }
+        if plain_ {
+            p.lines = Vec.with_capacity(to - from)
+            for k in from..to { p.lines.push(flat[order[k].to_u64()] & PLACE) }
+        } else {
+            p.own = Vec.with_capacity(to - from)
+            for k in from..to {
+                let x = flat[order[k].to_u64()]
+                p.own.push(if x & IN_TEXT == 0 { others[x] } else { Row { at: x, len: UNKNOWN } })
+            }
+        }
+        s.rows.parts.push(move p)
+        from = to
+    }
+    for p in move tail { s.rows.parts.push(move p) }
+    s.rows.count_again()
+}
+
+/// Whether most rows are still lines in the order of the file.
+pub fn Rows.in_order(x: Rows) -> bool {
+    let n: u64 = 0
+    for p in x.parts { if !p.marks.is_empty() { n += p.n } }
+    n * 2 > x.n
+}
+
+/// Gives the rows from `from` up to `to` that may have formulas, without a look at the others.
+pub fn Sheet.each_counting(s: Sheet, from: u64, to: u64, f: (u64, Row) -> ()) {
+    if from >= std.num.min(to, s.rows.n) { return }
+    for k in s.rows.part_of(from)..s.rows.parts.len() {
+        if s.rows.starts[k] >= to { return }
+        let p = s.rows.parts[k]
+        for i in 0..p.own.len() {
+            let r = s.rows.starts[k] + i
+            if p.own[i].may_count() && r >= from && r < to { f(r, p.own[i]) }
+        }
+    }
+}
+
+/// Like `each_row`, but the rows of simple lines have no length, which spares a look at the text.
+pub fn Sheet.each_line(s: Sheet, from: u64, to: u64, f: (Row) -> ()) {
+    let r = from
+    let k = s.rows.part_of(r)
+    while r < to {
+        let p = s.rows.parts[k]
+        let end = std.num.min(s.rows.starts[k] + p.n, to)
+        if p.open() { for i in r - s.rows.starts[k]..end - s.rows.starts[k] { f(p.own[i]) } } else if p.lines.is_empty() {
+            s.each_row(r, end) { _, row =>
+                f(row)
+                true
+            }
+        } else { for i in r - s.rows.starts[k]..end - s.rows.starts[k] { f(Row { at: IN_TEXT | SIMPLE | p.lines[i], len: UNKNOWN }) } }
+        r = end
+        k += 1
+    }
+}
+
+/// The bytes that a part has in the text, if they follow each other there.
+pub fn Sheet.run_of(s: Sheet, k: u64) -> Option<(u64, u64)> {
+    let p = s.rows.parts[k]
+    if p.marks.is_empty() { return .None }
+    let i = (p.n - 1) / STEP
+    let at = p.marks[i]
+    for _ in i * STEP..p.n { at = past_end(s.text, line_end(s.text, at)) }
+    .Some((p.marks[0], std.num.min(at, s.text.len())))
+}

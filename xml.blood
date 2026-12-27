@@ -1,0 +1,233 @@
+/// Reads XML piece by piece, and writes texts for it.
+namespace bloodsheet
+
+@derive(Copy, Eq)
+pub enum Piece { Open, Close, Text, End }
+
+/// Where the reader is in a text. After `next`, `from..to` is the piece with its brackets.
+pub struct Xml {
+    pub at: u64 = 0
+    pub kind: Piece = .End
+    pub from: u64 = 0
+    pub to: u64 = 0
+    /// The name without its prefix.
+    pub name_from: u64 = 0
+    pub name_to: u64 = 0
+    /// Whether an element ends where it opens, as `<a/>`.
+    pub empty: bool = false
+}
+
+pub fn Xml.next(mut x: Xml, s: str) -> bool {
+    let n = s.len()
+    loop {
+        if x.at >= n {
+            x.kind = .End
+            x.from = n
+            x.to = n
+            return false
+        }
+        x.from = x.at
+        if s.byte(x.at) != '<' {
+            x.to = std.text.find_byte_in(s, x.at, n, '<')
+            x.at = x.to
+            x.kind = .Text
+            return true
+        }
+        if x.at + 1 < n && (s.byte(x.at + 1) == '?' || s.byte(x.at + 1) == '!') {
+            let end: str = if s.byte(x.at + 1) == '?' { "?>" } else if starts_at(s, x.at, "<!--") { "-->" } else if starts_at(s, x.at, "<![CDATA[") { "]]>" } else { ">" }
+            let stop = std.text.find_sub_in(s, x.at, n, end) ?? n
+            x.at = std.num.min(stop + end.len(), n)
+            continue
+        }
+        let i = x.at + 1
+        let close = i < n && s.byte(i) == '/'
+        if close { i += 1 }
+        x.name_from = i
+        while i < n {
+            let c = s.byte(i)
+            if c == ':' { x.name_from = i + 1 }
+            if c == '>' || c == '/' || c <= 32 { break }
+            i += 1
+        }
+        x.name_to = i
+        // A value in quotes may hold a bracket.
+        let quote: u8 = 0
+        while i < n {
+            let c = s.byte(i)
+            if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '>' { break }
+            i += 1
+        }
+        x.empty = !close && i > 0 && i < n && s.byte(i - 1) == '/'
+        x.to = std.num.min(i + 1, n)
+        x.at = x.to
+        x.kind = if close { .Close } else { .Open }
+        return true
+    }
+}
+
+priv fn starts_at(s: str, at: u64, what: str) -> bool {
+    if at + what.len() > s.len() { return false }
+    for i in 0..what.len() { if s.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+pub fn Xml.is(x: Xml, s: str, name: str) -> bool { x.name_to - x.name_from == name.len() && starts_at(s, x.name_from, name) }
+
+pub fn Xml.opens(x: Xml, s: str, name: str) -> bool { x.kind is .Open && x.is(s, name) }
+pub fn Xml.closes(x: Xml, s: str, name: str) -> bool { x.kind is .Close && x.is(s, name) }
+
+/// Where the value of an attribute is, without its quotes. `name` is with its prefix, if it has one.
+pub fn Xml.attr_span(x: Xml, s: str, name: str) -> Option<(u64, u64)> { attr_in(s, x.name_to, x.to, name) }
+
+priv fn attr_in(s: str, from: u64, to: u64, name: str) -> Option<(u64, u64)> {
+    let i = from
+    loop {
+        while i < to && s.byte(i) <= 32 { i += 1 }
+        let start = i
+        while i < to && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' && s.byte(i) > 32 { i += 1 }
+        let end = i
+        if end == start { return .None }
+        while i < to && s.byte(i) != '"' && s.byte(i) != '\'' { i += 1 }
+        if i >= to { return .None }
+        let quote = s.byte(i)
+        i += 1
+        let v = i
+        while i < to && s.byte(i) != quote { i += 1 }
+        if end - start == name.len() && starts_at(s, start, name) { return .Some((v, i)) }
+        i += 1
+    }
+}
+
+pub fn Xml.attr(x: Xml, s: str, name: str) -> Option<str> {
+    let .Some((a, z)) = x.attr_span(s, name) else { return .None }
+    .Some(unescape(s, a, z))
+}
+
+pub fn Xml.number(x: Xml, s: str, name: str) -> Option<f64> {
+    let .Some(t) = x.attr(s, name) else { return .None }
+    (try std.num.parse_f64(t)).ok()
+}
+
+pub fn Xml.count(x: Xml, s: str, name: str) -> u64 {
+    let .Some((a, z)) = x.attr_span(s, name) else { return 0 }
+    digits_at(s, a, z)
+}
+
+priv fn digits_at(s: str, a: u64, z: u64) -> u64 {
+    let v: u64 = 0
+    for i in a..z {
+        let c = s.byte(i)
+        if c < '0' || c > '9' || v > 1_000_000_000_000 { break }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+pub fn Xml.yes(x: Xml, s: str, name: str, other: bool) -> bool {
+    let .Some((a, z)) = x.attr_span(s, name) else { return other }
+    a < z && s.byte(a) != '0' && s.byte(a) != 'f'
+}
+
+/// Goes past the end of the element that has just opened.
+pub fn Xml.skip(mut x: Xml, s: str) {
+    if x.empty { return }
+    let deep: u64 = 1
+    while deep > 0 && x.next(s) { if x.kind is .Open && !x.empty { deep += 1 } else if x.kind is .Close { deep -= 1 } }
+}
+
+/// The text in the element that has just opened, and goes past its end.
+pub fn Xml.inner(mut x: Xml, s: str) -> str {
+    if x.empty { return "" }
+    let out = ""
+    let deep: u64 = 1
+    while deep > 0 && x.next(s) {
+        match x.kind { .Text => out.push(unescape(s, x.from, x.to)), .Open => if !x.empty { deep += 1 }, .Close => deep -= 1, .End => {} }
+    }
+    out
+}
+
+pub fn unescape(s: str, from: u64, to: u64) -> str {
+    let i = from
+    while i < to && s.byte(i) != '&' && s.byte(i) != '\r' { i += 1 }
+    if i == to { return cut(s, from, to) }
+    let out = cut(s, from, i)
+    while i < to {
+        let c = s.byte(i)
+        if c == '\r' {
+            // Line ends count as one character.
+            out.push("\n")
+            i += if i + 1 < to && s.byte(i + 1) == '\n' { 2 } else { 1 }
+        } else if c != '&' {
+            let k = i
+            while k < to && s.byte(k) != '&' && s.byte(k) != '\r' { k += 1 }
+            out.push(s[i..k])
+            i = k
+        } else {
+            let end = std.text.find_byte_in(s, i, to, ';')
+            if end >= to {
+                out.push(s[i..to])
+                return out
+            }
+            let name = cut(s, i + 1, end)
+            match name {
+                "amp" => out.push("&"), "lt" => out.push("<"), "gt" => out.push(">"), "quot" => out.push("\""), "apos" => out.push("'")
+                _ => {
+                    let code: Option<u64> = .None
+                    if name.starts_with("#x") { code = (try std.num.parse_u64_radix(cut(name, 2, name.len()), 16)).ok() } else if name.starts_with("#") { code = (try std.num.parse_u64(cut(name, 1, name.len()))).ok() }
+                    if code is .Some(k) && k > 0 && k < 0x110000 && !(k >= 0xd800 && k < 0xe000) { std.text.push_scalar(mut out, k.to_u32()) } else { out.push(s[i..end + 1]) }
+                }
+            }
+            i = end + 1
+        }
+    }
+    out
+}
+
+/// A text for an element or an attribute.
+pub fn escape(s: str) -> str {
+    let hard = false
+    for i in 0..s.len() { let c = s.byte(i); if c == '&' || c == '<' || c == '>' || c == '"' || c < 32 { hard = true } }
+    if !hard { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let by: str = if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else if c == '>' { "&gt;" } else if c == '"' { "&quot;" } else { "" }
+        if by.is_empty() && (c >= 32 || c == '\n' || c == '\t') { continue }
+        out.push(s[from..i])
+        from = i + 1
+        // XML has no other control characters: Excel writes them like this.
+        if !by.is_empty() { out.push(by) } else { out.push("_x00${if c < 16 { "0" } else { "1" }}${"0123456789ABCDEF"[(c % 16).to_u64()..(c % 16).to_u64() + 1]}_") }
+    }
+    out.push(s[from..])
+    out
+}
+
+/// A text of Excel, where `_x000D_` stands for a character.
+pub fn from_excel(s: str) -> str {
+    if !s.contains("_x") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i + 7 <= s.len() {
+        if s.byte(i) == '_' && s.byte(i + 1) == 'x' && s.byte(i + 6) == '_' {
+            let code = (try std.num.parse_u64_radix(cut_bytes(s, i + 2, i + 6), 16)).ok()
+            if code is .Some(k) && !(k >= 0xd800 && k < 0xe000) {
+                out.push(s[from..i])
+                if k != 13 { std.text.push_scalar(mut out, k.to_u32()) }
+                i += 7
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..])
+    out
+}
+
+/// Part of a text, or "" if it would cut a character in two.
+priv fn cut_bytes(s: str, from: u64, to: u64) -> str { if s.is_char_boundary(from) && s.is_char_boundary(to) { cut(s, from, to) } else { "" } }
+
+/// Excel would take these texts for a character that it writes in another way.
+pub fn to_excel(s: str) -> str { escape(if s.contains("_x") { s.replace("_x", "_x005F_x") } else { s.clone() }) }

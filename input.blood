@@ -1,0 +1,225 @@
+/// What people type into cells: `5%`, `$1,200`, `2026-03-01`, `10:30`.
+namespace bloodsheet
+
+/// A typed value, and the format it asks for: "" for none.
+pub struct Typed { pub v: Value, pub code: str = "" }
+
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn small(s: str) -> Option<i64> {
+    if s.len() > 4 || !all_digits(s) { return .None }
+    (try std.num.parse_i64(s)).ok()
+}
+
+/// A plain decimal number, perhaps with groups of three: `-1,234.5` or `1e6`.
+priv fn read_number(s: str) -> Option<(f64, u64, bool)> {
+    let clean = ""
+    let digits: u64 = 0
+    let decs: u64 = 0
+    let point = false
+    let exp = false
+    let grouped = false
+    let group: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if std.text.is_ascii_digit(c) {
+            if !exp {
+                digits += 1
+                if point { decs += 1 } else { group += 1 }
+            }
+        } else if c == ',' {
+            if point || exp || digits == 0 || group > 3 || (grouped && group != 3) { return .None }
+            grouped = true
+            group = 0
+            continue
+        } else if c == '.' {
+            if point || exp || (grouped && group != 3) { return .None }
+            point = true
+        } else if c == 'e' || c == 'E' {
+            if exp || digits == 0 || i + 1 == s.len() { return .None }
+            exp = true
+        } else if c == '-' || c == '+' {
+            if i > 0 && s.byte(i - 1) != 'e' && s.byte(i - 1) != 'E' { return .None }
+        } else { return .None }
+        std.text.push_byte(mut clean, c)
+    }
+    if digits == 0 || (grouped && !point && group != 3) { return .None }
+    let v = (try std.num.parse_f64(clean)).ok() ?? std.f64.NAN
+    if !std.f64.is_finite(v) { return .None }
+    .Some((v, decs, grouped))
+}
+
+priv fn zeros(n: u64) -> str { if n == 0 { "" } else { ".${"0".repeat(std.num.min(n, 10))}" } }
+
+priv fn full_year(y: i64, len: u64) -> Option<i64> {
+    if len == 4 { .Some(y) } else if len <= 2 { .Some(if y < 30 { 2000 + y } else { 1900 + y }) } else { .None }
+}
+
+priv fn month_named(s: str) -> Option<i64> {
+    if s.len() < 3 { return .None }
+    for i in 0..12 {
+        let m = MONTHS[i]
+        if s.len() <= m.len() && std.text.eq_ignore_ascii_case(m[0..s.len()], s) { return .Some(i.to_i64() + 1) }
+    }
+    .None
+}
+
+priv fn read_date(s: str, day_first: bool) -> Option<Typed> {
+    let sep: str = if s.contains("/") { "/" } else if s.contains("-") { "-" } else { " " }
+    let raw = s.replace(",", " ").split(sep)
+    let parts: Vec<str> = []
+    for p in raw { if !p.trim().is_empty() { parts.push(p.trim()) } }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let y: i64 = 0
+    let m: i64 = 0
+    let d: i64 = 0
+    let code = ""
+    let named = month_named(parts[0])
+    let named2 = month_named(parts[1])
+    if named is .Some(k) {
+        // Dec 27, 2026, or Dec 2026
+        m = k
+        let .Some(a) = small(parts[1]) else { return .None }
+        if parts.len() == 3 {
+            d = a
+            y = full_year(small(parts[2]) ?? return .None, parts[2].len()) ?? return .None
+            code = "mmm d, yyyy"
+        } else if parts[1].len() == 4 {
+            d = 1
+            y = a
+            code = "mmm yyyy"
+        } else { return .None }
+    } else if named2 is .Some(k) {
+        // 27 Dec 2026
+        if parts.len() != 3 { return .None }
+        m = k
+        d = small(parts[0]) ?? return .None
+        y = full_year(small(parts[2]) ?? return .None, parts[2].len()) ?? return .None
+        code = "d mmm yyyy"
+    } else {
+        if sep == " " || parts.len() != 3 { return .None }
+        let .Some(a) = small(parts[0]) else { return .None }
+        let .Some(b) = small(parts[1]) else { return .None }
+        let .Some(c) = small(parts[2]) else { return .None }
+        if parts[0].len() == 4 {
+            y = a
+            m = b
+            d = c
+            code = if sep == "-" { "yyyy-mm-dd" } else { "yyyy/mm/dd" }
+        } else {
+            if sep == "-" && parts[2].len() != 4 { return .None }
+            let swap = (day_first || a > 12) && b <= 12
+            m = if swap { b } else { a }
+            d = if swap { a } else { b }
+            y = full_year(c, parts[2].len()) ?? return .None
+            code = if swap { "d${sep}m${sep}yyyy" } else { "m${sep}d${sep}yyyy" }
+        }
+    }
+    if !valid_date(y, m, d) { return .None }
+    .Some(Typed { v: .Num(serial_of(y, m, d)), code })
+}
+
+priv fn read_time(s: str) -> Option<Typed> {
+    let low = std.text.ascii_lower_str(s)
+    let half: i64 = -1
+    let body = low.clone()
+    if low.ends_with("am") || low.ends_with("pm") {
+        half = if low.ends_with("pm") { 12 } else { 0 }
+        body = cut(low, 0, low.len() - 2).trim()
+    }
+    let parts = body.split(":")
+    if parts.len() > 3 || (parts.len() < 2 && half < 0) { return .None }
+    let h = small(parts[0]) ?? return .None
+    let m = if parts.len() > 1 { small(parts[1]) ?? return .None } else { 0 }
+    let sec = if parts.len() > 2 { small(parts[2]) ?? return .None } else { 0 }
+    if m > 59 || sec > 59 || h > 9999 { return .None }
+    if half >= 0 {
+        if h < 1 || h > 12 { return .None }
+        h = h % 12 + half
+    }
+    let v = (h * 3600 + m * 60 + sec).to_f64() / 86_400.0
+    let seconds = if parts.len() > 2 { ":ss" } else { "" }
+    let code = if half >= 0 { "h:mm${seconds} AM/PM" } else if h > 23 { "[h]:mm${seconds}" } else if parts[0].len() == 2 { "hh:mm${seconds}" } else { "h:mm${seconds}" }
+    .Some(Typed { v: .Num(v), code })
+}
+
+pub fn read_input(text: str) -> Typed { read_typed(text, false) }
+
+/// Reads what someone typed. Text that is nothing else stays text, as it is.
+pub fn read_typed(text: str, day_first: bool) -> Typed {
+    let s = text.trim()
+    if s.is_empty() { return Typed { v: if text.is_empty() { .Empty } else { .Text(text.clone()) } } }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if std.text.is_ascii_digit(first) || first == '-' || first == '.' || first == '+' {
+        if read_number(s) is .Some(n) {
+            let code = if s.contains("e") || s.contains("E") { "0.00E+00" } else if n.2 { "#,##0${zeros(n.1)}" } else { "" }
+            return Typed { v: .Num(n.0), code }
+        }
+    }
+    if std.text.eq_ignore_ascii_case(s, "TRUE") { return Typed { v: .Bool(true) } }
+    if std.text.eq_ignore_ascii_case(s, "FALSE") { return Typed { v: .Bool(false) } }
+    if first == '#' { if parse_fault(s) is .Some(f) { return Typed { v: .Bad(f) } } }
+    if last == '%' {
+        let body = cut(s, 0, s.len() - 1).trim()
+        if read_number(body) is .Some(n) { return Typed { v: .Num(shift_point(body, n.0)), code: "0${zeros(n.1)}%" } }
+    }
+    if read_money(s) is .Some(t) { return t }
+    if std.text.is_ascii_digit(last) || last == 'm' || last == 'M' {
+        if s.len() > 40 { return Typed { v: .Text(text.clone()) } }
+        if s.contains(":") || last == 'm' || last == 'M' {
+            if read_time(s) is .Some(t) { return t }
+            // A date and a time.
+            let gap = (try s.find("T")).ok()
+            if gap is .None { gap = (try s.find(" ")).ok() }
+            if gap is .Some(at) && std.text.is_ascii_digit(first) {
+                if read_date(s[0..at], day_first) is .Some(d) && read_time(s[at + 1..]) is .Some(t) {
+                    if d.v is .Num(a) && t.v is .Num(b) && b < 1.0 { return Typed { v: .Num(a + b), code: "${d.code} ${t.code}" } }
+                }
+            }
+        } else if read_date(s, day_first) is .Some(t) { return t }
+    }
+    Typed { v: .Text(text.clone()) }
+}
+
+/// A hundredth of a number, from its digits, so that `7%` is 0.07 to the last digit.
+priv fn shift_point(digits: str, v: f64) -> f64 { std.num.parse_f64("${digits.replace(",", "")}e-2") ?? (v / 100.0) }
+
+priv const COINS: [str; 7] = ["$$", "€", "£", "¥", "₹", "Rp", "₩"]
+
+/// `$5`, `-$5.00`, `($5)` and `5 €`.
+priv fn read_money(s: str) -> Option<Typed> {
+    let body = s.clone()
+    let minus = false
+    if s.len() > 2 && s.byte(0) == '(' && s.byte(s.len() - 1) == ')' {
+        minus = true
+        body = cut(s, 1, s.len() - 1).trim()
+    } else if s.byte(0) == '-' {
+        minus = true
+        body = cut(s, 1, s.len()).trim()
+    }
+    for coin in COINS {
+        if body.starts_with(coin) {
+            let .Some(n) = read_number(cut(body, coin.len(), body.len()).trim()) else { return .None }
+            if n.0 < 0.0 { return .None }
+            let sign: str = if coin == "$$" { coin } else { "[$$${coin}]" }
+            return .Some(Typed { v: .Num(if minus { 0.0 - n.0 } else { n.0 }), code: "${sign}#,##0${zeros(n.1)}" })
+        }
+        if body.ends_with(coin) && coin != "Rp" {
+            let .Some(n) = read_number(cut(body, 0, body.len() - coin.len()).trim()) else { return .None }
+            if n.0 < 0.0 { return .None }
+            return .Some(Typed { v: .Num(if minus { 0.0 - n.0 } else { n.0 }), code: "#,##0${zeros(n.1)} [$$${coin}]" })
+        }
+    }
+    if minus && s.byte(0) == '(' {
+        let .Some(n) = read_number(body) else { return .None }
+        if n.0 < 0.0 { return .None }
+        return .Some(Typed { v: .Num(0.0 - n.0), code: "#,##0${zeros(n.1)}_);(#,##0${zeros(n.1)})" })
+    }
+    .None
+}

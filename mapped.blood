@@ -1,0 +1,42 @@
+/// Large files as memory that macOS reads from the disk when someone looks, and takes back when it
+/// needs the room.
+namespace bloodsheet
+
+pub extern service Pages {
+    fn clone_file(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 = "clonefile"
+    fn open_at(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn unlink_file(@ptr path: [u8]) -> i32 = "unlink"
+    fn seek(fd: i32, at: i64, from: i32) -> i64 = "lseek"
+    fn close_file(fd: i32) -> i32 = "close"
+    fn map_over(@ptr mut at: [u8], len: u64, prot: i32, flags: i32, fd: i32, from: i64) -> i64 = "mmap"
+}
+
+/// Files from this size on are mapped. Smaller ones are read.
+priv const MAP_FROM: u64 = 2_000_000
+
+priv fn c_path(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0)
+    v
+}
+
+/// The bytes of a file, without a copy of them in memory. What it shows is a clone of the file, which
+/// takes no room on the disk, has no name, and does not change when another app writes the file.
+/// `None` if the disk cannot do this.
+pub fn map_file(path: str, size: u64) -> Option<Vec<u8>> needs { std.sys.Clock, Pages, std.tasks.Tasks } {
+    if size < MAP_FROM { return .None }
+    let temp = c_path("/private/tmp/bloodsheet-${std.sys.Clock.now()}-${size}")
+    if Pages.clone_file(c_path(path).view_of(), temp.view_of(), 0) != 0 { return .None }
+    let fd = Pages.open_at(temp.view_of(), 0)
+    let _ = Pages.unlink_file(temp.view_of())
+    if fd < 0 { return .None }
+    let out: Option<Vec<u8>> = .None
+    if Pages.seek(fd, 0, 2) == size.to_i64() {
+        // Memory that nobody has touched yet, for which the pages of the file step in. Changes to
+        // them would stay in memory: 3 is to read and write, 0x12 is private and at this place.
+        let v: Vec<u8> = Vec.filled(size, 0)
+        if Pages.map_over(mut v.view_of_mut(), size, 3, 0x12, fd, 0) > 0 { out = .Some(move v) }
+    }
+    let _ = Pages.close_file(fd)
+    out
+}

@@ -1,0 +1,1285 @@
+/// Functions that work on ranges, choose what to calculate, or give a block of values.
+namespace bloodsheet
+
+priv fn arg_num(b: Book, mut c: Ctx, nodes: Vec<Node>, args: Vec<u32>, i: u64, other: f64) -> Result<f64, Fault> needs { std.tasks.Tasks } {
+    if i >= args.len() || nodes[args[i].to_u64()] is .Missing { return .Ok(other) }
+    one(b, mut c, nodes, args[i]).number()
+}
+
+priv fn arg_truth(b: Book, mut c: Ctx, nodes: Vec<Node>, args: Vec<u32>, i: u64, other: bool) -> Result<bool, Fault> needs { std.tasks.Tasks } {
+    if i >= args.len() || nodes[args[i].to_u64()] is .Missing { return .Ok(other) }
+    one(b, mut c, nodes, args[i]).truth()
+}
+
+/// The numbers in these arguments. In cells, texts and booleans do not count.
+priv fn gather(b: Book, mut c: Ctx, nodes: Vec<Node>, args: Vec<u32>, from: u64) -> Result<Vec<f64>, Fault> needs { std.tasks.Tasks } {
+    let out: Vec<f64> = []
+    for i in from..args.len() {
+        let v = eval(b, mut c, nodes, args[i])
+        match numbers_in(b, v, mut out) { .Some(e) => return .Err(e), .None => {} }
+    }
+    .Ok(out)
+}
+
+/// The sum, the count and the like of the numbers in the arguments.
+priv fn sum_up(b: Book, mut c: Ctx, nodes: Vec<Node>, args: Vec<u32>) -> Result<Tally, Fault> needs { std.tasks.Tasks } {
+    let t = Tally {}
+    for i in 0..args.len() {
+        let v = eval(b, mut c, nodes, args[i])
+        if v is .Cells { sheet, area } {
+            match b.sheets[sheet].sum_up(area) { .Ok(x) => t.join(x), .Err(e) => return .Err(e) }
+            continue
+        }
+        let ns: Vec<f64> = []
+        if numbers_in(b, v, mut ns) is .Some(e) { return .Err(e) }
+        for n in ns { t.count(n) }
+    }
+    .Ok(t)
+}
+
+priv fn numbers_in(b: Book, v: Val, mut out: Vec<f64>) -> Option<Fault> needs { std.tasks.Tasks } {
+    let wrong: Option<Fault> = .None
+    match v {
+        .One(x) => {
+            if x is .Empty { return .None }
+            match x.number() { .Ok(n) => out.push(n), .Err(e) => return .Some(e) }
+        }
+        .Grid { cells, .. } => {
+            for x in cells {
+                match x { .Num(n) => out.push(n), .Bad(e) => if wrong is .None { wrong = .Some(e) }, _ => {} }
+            }
+        }
+        .Cells { sheet, area } => {
+            let from = area.r0.to_u64()
+            let to = std.num.min(area.r1.to_u64() + 1, b.sheets[sheet].rows.len())
+            if to <= from { return .None }
+            if to - from < 20_000 { return numbers_of(b.sheets[sheet], area, from, to, mut out) }
+            let size: u64 = 65_536
+            let parts = std.tasks.for_n_bounded((to - from + size - 1) / size, std.tasks.Tasks.width()) { k =>
+                let ns: Vec<f64> = []
+                let e = numbers_of(b.sheets[sheet], area, from + k * size, std.num.min(from + (k + 1) * size, to), mut ns)
+                (ns, e)
+            }
+            for p in move parts {
+                if wrong is .None { wrong = p.1 }
+                out.append_copy(p.0)
+            }
+        }
+    }
+    wrong
+}
+
+priv fn numbers_of(s: Sheet, area: Area, from: u64, to: u64, mut out: Vec<f64>) -> Option<Fault> {
+    let wrong: Option<Fault> = .None
+    s.each_row(from, to) { _, row =>
+        s.scan_row(row, area.c0.to_u64(), area.c1.to_u64() + 1, false) { _, x =>
+            match x.v { .Num(n) => out.push(n), .Bad(e) => wrong = .Some(e), _ => {} }
+            wrong is .None
+        }
+        wrong is .None
+    }
+    wrong
+}
+
+/// A sum that keeps the small parts that plain addition loses.
+pub fn total(ns: Vec<f64>) -> f64 {
+    let sum = 0.0
+    let lost = 0.0
+    for n in ns {
+        let t = sum + n
+        lost += if std.f64.abs(sum) >= std.f64.abs(n) { (sum - t) + n } else { (n - t) + sum }
+        sum = t
+    }
+    let v = sum + lost
+    if std.f64.is_finite(v) { v } else { sum }
+}
+
+priv fn mean(ns: Vec<f64>) -> f64 { total(ns) / ns.len().to_f64() }
+
+priv fn variance(ns: Vec<f64>, whole: bool) -> Val {
+    let n = ns.len().to_f64()
+    if n < (if whole { 1.0 } else { 2.0 }) { return bad(.Div) }
+    let m = mean(ns)
+    let sq: Vec<f64> = []
+    for x in ns { sq.push((x - m) * (x - m)) }
+    num(total(sq) / (if whole { n } else { n - 1.0 }))
+}
+
+priv fn root(v: Val) -> Val { if v is .One(.Num(n)) { num(std.f64.sqrt(n)) } else { v.clone() } }
+
+priv fn sorted(ns: Vec<f64>) -> Vec<f64> {
+    let out = ns.clone()
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+priv fn percentile(ns: Vec<f64>, k: f64) -> Val {
+    if ns.is_empty() || k < 0.0 || k > 1.0 { return bad(.Num) }
+    let s = sorted(ns)
+    let at = k * (s.len() - 1).to_f64()
+    let i = std.f64.floor(at).to_u64()
+    if i + 1 >= s.len() { return num(s[s.len() - 1]) }
+    num(s[i] + (s[i + 1] - s[i]) * (at - i.to_f64()))
+}
+
+/// What the functions of SUBTOTAL, counted from 1, make of numbers.
+priv fn aggregate(kind: i64, ns: Vec<f64>, filled: u64) -> Val {
+    match kind {
+        1 => if ns.is_empty() { bad(.Div) } else { num(mean(ns)) }
+        2 => num(ns.len().to_f64())
+        3 => num(filled.to_f64())
+        4 | 5 => {
+            if ns.is_empty() { return num(0.0) }
+            let v = ns[0]
+            for n in ns { v = if kind == 4 { std.f64.max(v, n) } else { std.f64.min(v, n) } }
+            num(v)
+        }
+        6 => {
+            if ns.is_empty() { return num(0.0) }
+            let v = 1.0
+            for n in ns { v *= n }
+            num(v)
+        }
+        7 => root(variance(ns, false))
+        8 => root(variance(ns, true))
+        9 => num(total(ns))
+        10 => variance(ns, false)
+        11 => variance(ns, true)
+        12 => percentile(ns, 0.5)
+        13 => mode(ns)
+        _ => bad(.Value)
+    }
+}
+
+priv fn mode(ns: Vec<f64>) -> Val {
+    let s = sorted(ns)
+    let best: u64 = 1
+    let at: Vec<f64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let j = i
+        while j < s.len() && s[j] == s[i] { j += 1 }
+        if j - i > best {
+            best = j - i
+            at.clear()
+        }
+        if j - i == best && best > 1 { at.push(s[i]) }
+        i = j
+    }
+    // Of values that come as often, the one that comes first.
+    for n in ns { for a in at { if a == n { return num(n) } } }
+    bad(.Na)
+}
+
+// Conditions, as in SUMIF
+
+pub struct Test { pub op: Op, pub v: Value, pub pat: Vec<u32> = [], pub wild: bool = false }
+
+pub fn read_test(v: Value) -> Test {
+    let .Text(s) = v else { return Test { op: .Eq, v: v.clone() } }
+    let op = Op.Eq
+    let from: u64 = 0
+    if s.starts_with("<>") { op = .Ne; from = 2 } else if s.starts_with("<=") { op = .Le; from = 2 } else if s.starts_with(">=") { op = .Ge; from = 2 }
+        else if s.starts_with("<") { op = .Lt; from = 1 } else if s.starts_with(">") { op = .Gt; from = 1 } else if s.starts_with("=") { from = 1 }
+    let rest = cut(s, from, s.len())
+    if rest.is_empty() { return Test { op, v: if from == 0 { .Text("") } else { .Empty } } }
+    let typed = read_input(rest).v
+    if !(typed is .Text(_)) { return Test { op, v: typed.clone() } }
+    if rest.contains("*") || rest.contains("?") || rest.contains("~") {
+        return Test { op, v: .Text(rest.clone()), pat: chars(std.text.lower(rest)), wild: true }
+    }
+    Test { op, v: .Text(rest) }
+}
+
+pub fn Test.fits(t: Test, x: Value) -> bool {
+    match t.v {
+        // "=" alone finds empty cells, "<>" those that are not.
+        .Empty => return (x is .Empty) == (t.op is .Eq)
+        .Text(want) => {
+            if t.wild {
+                let hit = if x is .Text(s) { wild_from(t.pat, 0, chars(std.text.lower(s)), 0, true) } else { false }
+                return if t.op is .Ne { !hit } else { hit }
+            }
+            if want.is_empty() && t.op is .Eq { return x is .Empty || x.same(t.v) }
+            let .Text(s) = x else { return t.op is .Ne }
+            return ordered(t.op, compare_text(s, want))
+        }
+        .Num(n) => {
+            if x is .Num(m) { return ordered(t.op, if close(m, n) { .Equal } else if m < n { .Less } else { .Greater }) }
+            // A text that holds the same number counts as equal.
+            if x is .Text(_) && (t.op is .Eq || t.op is .Ne) && x.number() is .Ok(m) { return (m == n) == (t.op is .Eq) }
+            return t.op is .Ne
+        }
+        _ => return x.same(t.v) == !(t.op is .Ne)
+    }
+}
+
+priv fn ordered(op: Op, o: Ordering) -> bool {
+    match op {
+        .Eq => o is .Equal, .Ne => !(o is .Equal), .Lt => o is .Less, .Le => !(o is .Greater), .Gt => o is .Greater, .Ge => !(o is .Less)
+        _ => false
+    }
+}
+
+/// Runs `f` for each place, counted from the first cell, where all pairs of range and condition fit.
+priv fn matching(b: Book, mut c: Ctx, nodes: Vec<Node>, args: Vec<u32>, from: u64, f: (u32, u32) -> ()) -> Option<Fault> needs { std.tasks.Tasks } {
+    let ranges: Vec<Val> = []
+    let tests: Vec<Test> = []
+    let i = from
+    while i + 1 < args.len() {
+        ranges.push(eval(b, mut c, nodes, args[i]))
+        tests.push(read_test(one(b, mut c, nodes, args[i + 1])))
+        i += 2
+    }
+    if ranges.is_empty() { return .Some(.Value) }
+    let (rows, cols) = ranges[0].size(b)
+    for r in ranges { if r.size(b) != (rows, cols) { return .Some(.Value) } }
+    // Past the last row there are only empty cells, which most conditions do not fit.
+    if !tests[0].fits(.Empty) && ranges[0] is .Cells { sheet, area } {
+        let have = b.sheets[sheet].rows.len().to_u32()
+        rows = if have <= area.r0 { 0 } else { std.num.min(rows, have - area.r0) }
+    }
+    for r in 0..rows {
+        for k in 0..cols {
+            let ok = true
+            for t in 0..tests.len() {
+                if !fits_at(b, ranges[t], r, k, tests[t]) {
+                    ok = false
+                    break
+                }
+            }
+            if ok { f(r, k) }
+        }
+    }
+    .None
+}
+
+priv fn fits_at(b: Book, v: Val, r: u32, k: u32, t: Test) -> bool {
+    if v is .Cells { sheet, area } {
+        return match b.sheets[sheet].cell(area.r0 + r, area.c0 + k) { .Some(x) => t.fits(x.v), .None => t.fits(.Empty) }
+    }
+    t.fits(v.at(b, r, k))
+}
+
+/// The value at a place counted from the first cell of a range, which may lie outside of it.
+priv fn beside(b: Book, v: Val, r: u32, k: u32) -> Value {
+    if v is .Cells { sheet, area } { return b.sheets[sheet].value(area.r0 + r, area.c0 + k) }
+    v.at(b, r, k)
+}
+
+// Lookups
+
+/// How a lookup finds: the value itself, or else the next smaller or larger one, or a pattern.
+@derive(Copy, Eq)
+priv enum Way { Exact, Smaller, Larger, Wild }
+
+/// The place of a value in a row or column of `n` values.
+priv fn seek(b: Book, mut c: Ctx, v: Val, n: u32, key: Value, way: Way, back: bool) -> Option<u32> {
+    let down = v.size(b).0 > 1
+    if way is .Wild && key is .Text(s) && (s.contains("*") || s.contains("?") || s.contains("~")) {
+        let t = Test { op: .Eq, v: key.clone(), pat: chars(std.text.lower(s)), wild: true }
+        for i in 0..n {
+            let k = if back { n - 1 - i } else { i }
+            if fits_at(b, v, if down { k } else { 0 }, if down { 0 } else { k }, t) { return .Some(k) }
+        }
+        return .None
+    }
+    if (way is .Exact || way is .Wild) && !back && down && n > 32 && v is .Cells { sheet, area } { return c.find(b, sheet, area, key) }
+    let best: Option<(u32, Value)> = .None
+    for i in 0..n {
+        let k = if back { n - 1 - i } else { i }
+        let x = beside(b, v, if down { k } else { 0 }, if down { 0 } else { k })
+        if rank(x) != rank(key) || x is .Empty { continue }
+        match x.compare(key) {
+            .Equal => return .Some(k)
+            .Less => {
+                if !(way is .Smaller) { continue }
+                if best is .Some(have) && !(x.compare(have.1) is .Greater) { continue }
+                best = .Some((k, x))
+            }
+            .Greater => {
+                if !(way is .Larger) { continue }
+                if best is .Some(have) && !(x.compare(have.1) is .Less) { continue }
+                best = .Some((k, x))
+            }
+        }
+    }
+    if best is .Some(have) { .Some(have.0) } else { .None }
+}
+
+/// The last place in an ordered row or column whose value is not past the key.
+priv fn seek_ordered(b: Book, v: Val, n: u32, key: Value, falling: bool) -> Option<u32> {
+    let down = v.size(b).0 > 1
+    let lo: u32 = 0
+    let hi = n
+    let found: Option<u32> = .None
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = mid
+        // Values of another kind do not take part: look at the next one that does.
+        while k < hi {
+            let x = beside(b, v, if down { k } else { 0 }, if down { 0 } else { k })
+            if rank(x) == rank(key) && !(x is .Empty) { break }
+            k += 1
+        }
+        if k == hi {
+            hi = mid
+            continue
+        }
+        let o = beside(b, v, if down { k } else { 0 }, if down { 0 } else { k }).compare(key)
+        if o is .Equal || (o is .Less) != falling {
+            found = .Some(k)
+            lo = k + 1
+        } else { hi = mid }
+    }
+    found
+}
+
+/// A column by its values, so that thousands of lookups in it do not each read all of it.
+pub struct Index { pub sheet: u64, pub area: Area, pub rev: u64, pub places: Map<str, u32> }
+
+priv fn key_of(v: Value) -> str {
+    match v { .Num(n) => "n${trim_zeros(std.text.fmt_f64_sci(n, 14))}", .Text(s) => "t${std.text.lower(s)}", .Bool(x) => if x { "b1" } else { "b0" }, .Bad(f) => "e${f.text()}", .Empty => "" }
+}
+
+/// The first row, counted from the first of the area, that holds this value.
+pub fn Ctx.find(mut c: Ctx, b: Book, sheet: u64, area: Area, key: Value) -> Option<u32> {
+    if key is .Empty { return .None }
+    let rev = b.sheets[sheet].col_rev(area.c0)
+    let at: Option<u64> = .None
+    for i in 0..c.index.len() { if c.index[i].sheet == sheet && c.index[i].area == area { at = .Some(i) } }
+    if at is .Some(i) && c.index[i].rev == rev { return c.index[i].places.lookup(key_of(key)) }
+    let places: Map<str, u32> = Map.new()
+    let s = b.sheets[sheet]
+    s.each_row(area.r0.to_u64(), area.r1.to_u64() + 1) { r, row =>
+        s.scan_row(row, area.c0.to_u64(), area.c0.to_u64() + 1, true) { _, x =>
+            if !(x.v is .Empty) {
+                let k = key_of(x.v)
+                if !places.contains(k) { places.put(k, r.to_u32() - area.r0) }
+            }
+            false
+        }
+        true
+    }
+    let found = places.lookup(key_of(key))
+    let new = Index { sheet, area, rev, places }
+    if at is .Some(i) { c.index[i] = move new } else {
+        if c.index.len() >= 16 { let _ = c.index.try_remove(0) }
+        c.index.push(move new)
+    }
+    found
+}
+
+/// A part of a block that is a block itself: still cells if it was.
+priv fn part(b: Book, v: Val, r: u32, k: u32, rows: u32, cols: u32) -> Val {
+    if v is .Cells { sheet, area } {
+        return .Cells { sheet, area: Area { r0: area.r0 + r, c0: area.c0 + k, r1: area.r0 + r + rows - 1, c1: area.c0 + k + cols - 1 } }
+    }
+    if rows == 1 && cols == 1 { return .One(v.at(b, r, k)) }
+    let cells: Vec<Value> = []
+    for i in 0..rows { for j in 0..cols { cells.push(v.at(b, r + i, k + j)) } }
+    .Grid { rows, cols, cells }
+}
+
+/// A block of some rows, or some columns, of another.
+priv fn pick(b: Book, v: Val, places: Vec<u32>, by_col: bool) -> Val {
+    let (rows, cols) = v.size(b)
+    if places.is_empty() { return bad(.Value) }
+    let n = places.len().to_u32()
+    let cells: Vec<Value> = []
+    if by_col {
+        for i in 0..rows { for p in places { cells.push(v.at(b, i, p)) } }
+        return .Grid { rows, cols: n, cells }
+    }
+    for p in places { for j in 0..cols { cells.push(v.at(b, p, j)) } }
+    .Grid { rows: n, cols, cells }
+}
+
+/// The order in which places come when sorted by these keys. Empty ones come last.
+pub fn order_of(keys: Vec<Vec<Value>>, falling: Vec<bool>, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..n { out.push(i.to_u32()) }
+    out.sort_by { x, y =>
+        for k in 0..keys.len() {
+            let a = keys[k][x.to_u64()]
+            let z = keys[k][y.to_u64()]
+            if a is .Empty || z is .Empty {
+                if a is .Empty && z is .Empty { continue }
+                return if a is .Empty { Ordering.Greater } else { .Less }
+            }
+            let o = a.compare(z)
+            if o is .Equal { continue }
+            if falling[k] { return if o is .Less { Ordering.Greater } else { .Less } }
+            return o
+        }
+        x.cmp(y)
+    }
+    out
+}
+
+// Days
+
+/// Whether a day is one to work on.
+priv fn is_work(day: f64, holidays: Vec<f64>) -> bool {
+    if day_of_week(day) >= 5 { return false }
+    for h in holidays { if std.f64.floor(h) == day { return false } }
+    true
+}
+
+priv fn net_value(rate: f64, ns: Vec<f64>) -> f64 {
+    let v = 0.0
+    let k = 1.0
+    for n in ns {
+        v += n / k
+        k *= 1.0 + rate
+    }
+    v
+}
+
+priv fn net_value_at(rate: f64, ns: Vec<f64>, days: Vec<f64>) -> f64 {
+    let v = 0.0
+    for i in 0..ns.len() { v += ns[i] / std.f64.pow(1.0 + rate, (days[i] - days[0]) / 365.0) }
+    v
+}
+
+/// The rate at which a value is 0.
+priv fn solve(guess: f64, at: (f64) -> f64) -> Val {
+    let r = guess
+    for _ in 0..60 {
+        let y = at(r)
+        let slope = (at(r + 1e-6) - y) / 1e-6
+        if slope == 0.0 || !std.f64.is_finite(slope) { break }
+        let next = r - y / slope
+        if !std.f64.is_finite(next) || next <= -1.0 { break }
+        if std.f64.abs(next - r) < 1e-10 { return num(next) }
+        r = next
+    }
+    // Newton's way went wrong: look where the sign changes, and halve.
+    let lo = -0.99
+    let y0 = at(lo)
+    for step in 1..200 {
+        let hi = -0.99 + step.to_f64() * 0.05
+        let y1 = at(hi)
+        if (y0 < 0.0) != (y1 < 0.0) {
+            for _ in 0..100 {
+                let mid = (lo + hi) / 2.0
+                if (at(mid) < 0.0) == (y0 < 0.0) { lo = mid } else { hi = mid }
+            }
+            return num((lo + hi) / 2.0)
+        }
+        lo = hi
+        y0 = y1
+    }
+    bad(.Num)
+}
+
+priv fn random(mut c: Ctx) -> f64 {
+    c.seed = c.seed ^ (c.seed << 13)
+    c.seed = c.seed ^ (c.seed >> 7)
+    c.seed = c.seed ^ (c.seed << 17)
+    (c.seed >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// Pairs of numbers from two blocks of the same size.
+priv fn pairs(b: Book, x: Val, y: Val) -> Result<(Vec<f64>, Vec<f64>), Fault> {
+    let xs = x.cells(b)
+    let ys = y.cells(b)
+    if xs.len() != ys.len() { return .Err(.Na) }
+    let p: Vec<f64> = []
+    let q: Vec<f64> = []
+    for i in 0..xs.len() {
+        if xs[i] is .Bad(e) { return .Err(e) }
+        if ys[i] is .Bad(e) { return .Err(e) }
+        if xs[i] is .Num(m) && ys[i] is .Num(n) {
+            p.push(m)
+            q.push(n)
+        }
+    }
+    if p.is_empty() { return .Err(.Div) }
+    .Ok((p, q))
+}
+
+priv fn common(a: f64, b: f64) -> f64 {
+    let x = a
+    let y = b
+    while y > 0.0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+pub fn special(b: Book, mut c: Ctx, nodes: Vec<Node>, f: Fn, args: Vec<u32>) -> Val needs { std.tasks.Tasks } {
+    match f {
+        // Those that choose what to calculate
+        .If => {
+            let t = eval(b, mut c, nodes, args[0])
+            if !is_one(t) && c.blocks {
+                let x = if args.len() > 1 { eval(b, mut c, nodes, args[1]) } else { yes(true) }
+                let y = if args.len() > 2 { eval(b, mut c, nodes, args[2]) } else { yes(false) }
+                let (rows, cols) = t.size(b)
+                for v in [x.size(b), y.size(b)] {
+                    rows = std.num.max(rows, v.0)
+                    cols = std.num.max(cols, v.1)
+                }
+                let cells: Vec<Value> = []
+                for i in 0..rows {
+                    for j in 0..cols {
+                        cells.push(match t.at(b, i, j).truth() { .Ok(true) => x.at(b, i, j), .Ok(false) => y.at(b, i, j), .Err(e) => .Bad(e) })
+                    }
+                }
+                return .Grid { rows, cols, cells }
+            }
+            match t.single(b, c.row, c.col).truth() {
+                .Err(e) => bad(e)
+                .Ok(true) => if args.len() > 1 { eval(b, mut c, nodes, args[1]) } else { yes(true) }
+                .Ok(false) => if args.len() > 2 { eval(b, mut c, nodes, args[2]) } else { yes(false) }
+            }
+        }
+        .Ifs => {
+            let i: u64 = 0
+            while i + 1 < args.len() {
+                match one(b, mut c, nodes, args[i]).truth() {
+                    .Err(e) => return bad(e)
+                    .Ok(true) => return eval(b, mut c, nodes, args[i + 1])
+                    .Ok(false) => {}
+                }
+                i += 2
+            }
+            bad(.Na)
+        }
+        .Iferror | .Ifna => {
+            let v = eval(b, mut c, nodes, args[0])
+            let na_only = f is .Ifna
+            if is_one(v) {
+                let hit = match v.at(b, 0, 0) { .Bad(e) => !na_only || e == .Na, _ => false }
+                return if hit { eval(b, mut c, nodes, args[1]) } else { v }
+            }
+            let other = eval(b, mut c, nodes, args[1])
+            let (rows, cols) = v.size(b)
+            let cells: Vec<Value> = []
+            for i in 0..rows {
+                for j in 0..cols {
+                    let x = v.at(b, i, j)
+                    let hit = match x { .Bad(e) => !na_only || e == .Na, _ => false }
+                    cells.push(if hit { other.at(b, i, j) } else { x })
+                }
+            }
+            .Grid { rows, cols, cells }
+        }
+        .Switch => {
+            let v = one(b, mut c, nodes, args[0])
+            if v is .Bad(e) { return bad(e) }
+            let i: u64 = 1
+            while i + 1 < args.len() {
+                let x = one(b, mut c, nodes, args[i])
+                if v.compare(x) is .Equal { return eval(b, mut c, nodes, args[i + 1]) }
+                i += 2
+            }
+            if i < args.len() { eval(b, mut c, nodes, args[i]) } else { bad(.Na) }
+        }
+        .Choose => match one(b, mut c, nodes, args[0]).number() {
+            .Err(e) => bad(e)
+            .Ok(n) => if n < 1.0 || n >= args.len().to_f64() { bad(.Value) } else { eval(b, mut c, nodes, args[whole(n).to_u64()]) }
+        }
+        .Let => {
+            let had = c.vars.len()
+            let i: u64 = 0
+            while i + 1 < args.len() {
+                let v = eval(b, mut c, nodes, args[i + 1])
+                if nodes[args[i].to_u64()] is .Var(k) {
+                    while c.vars.len() <= k.to_u64() { c.vars.push(bad(.Name)) }
+                    c.vars[k.to_u64()] = v
+                }
+                i += 2
+            }
+            let v = eval(b, mut c, nodes, args[args.len() - 1])
+            c.vars.truncate(had)
+            v
+        }
+        .And | .Or | .Xor => {
+            let any = false
+            let all = true
+            let odd = false
+            let seen = false
+            let wrong: Option<Fault> = .None
+            for a in args {
+                let v = eval(b, mut c, nodes, a)
+                let direct = v is .One(_)
+                v.each(b) { x =>
+                    if x is .Empty || (x is .Text(_) && !direct) { return }
+                    match x.truth() {
+                        .Ok(t) => {
+                            seen = true
+                            if t { any = true; odd = !odd } else { all = false }
+                        }
+                        .Err(e) => if wrong is .None { wrong = .Some(e) }
+                    }
+                }
+            }
+            if wrong is .Some(e) { return bad(e) }
+            if !seen { return bad(.Value) }
+            yes(match f { .And => all, .Or => any, _ => odd })
+        }
+
+        // Numbers
+        .Sum | .Average | .Min | .Max => match sum_up(b, mut c, nodes, args) {
+            .Ok(t) => match f {
+                .Sum => num(t.result())
+                .Min => num(t.least)
+                .Max => num(t.most)
+                _ => if t.numbers == 0 { bad(.Div) } else { num(t.result() / t.numbers.to_f64()) }
+            }
+            .Err(e) => bad(e)
+        }
+        .Product => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => aggregate(6, ns, 0), .Err(e) => bad(e) }
+        .Median => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => percentile(ns, 0.5), .Err(e) => bad(e) }
+        .Mode | .ModeSngl => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => mode(ns), .Err(e) => bad(e) }
+        .Stdev | .StdevS => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => aggregate(7, ns, 0), .Err(e) => bad(e) }
+        .Stdevp | .StdevP => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => aggregate(8, ns, 0), .Err(e) => bad(e) }
+        .Var | .VarS => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => aggregate(10, ns, 0), .Err(e) => bad(e) }
+        .Varp | .VarP => match gather(b, mut c, nodes, args, 0) { .Ok(ns) => aggregate(11, ns, 0), .Err(e) => bad(e) }
+        .Sumsq => match gather(b, mut c, nodes, args, 0) {
+            .Err(e) => bad(e)
+            .Ok(ns) => {
+                let sq: Vec<f64> = []
+                for n in ns { sq.push(n * n) }
+                num(total(sq))
+            }
+        }
+        .Geomean => match gather(b, mut c, nodes, args, 0) {
+            .Err(e) => bad(e)
+            .Ok(ns) => {
+                let logs: Vec<f64> = []
+                for n in ns { if n <= 0.0 { return bad(.Num) }; logs.push(std.f64.ln(n)) }
+                if ns.is_empty() { bad(.Num) } else { num(std.f64.exp(mean(logs))) }
+            }
+        }
+        .Gcd | .Lcm => match gather(b, mut c, nodes, args, 0) {
+            .Err(e) => bad(e)
+            .Ok(ns) => {
+                let v = if f is .Gcd { 0.0 } else { 1.0 }
+                for n in ns {
+                    let k = std.f64.floor(n)
+                    if k < 0.0 { return bad(.Num) }
+                    if f is .Gcd { v = common(v, k) } else if k == 0.0 { return num(0.0) } else { v = v / common(v, k) * k }
+                }
+                num(v)
+            }
+        }
+        .Count | .Counta => {
+            let n: u64 = 0
+            for a in args {
+                let v = eval(b, mut c, nodes, a)
+                let direct = v is .One(_)
+                let given = nodes[a.to_u64()] is .Lit(_)
+                v.each(b) { x =>
+                    match x {
+                        .Num(_) => n += 1
+                        .Empty => if direct && given { n += 1 }
+                        _ => if f is .Counta || (direct && x.number() is .Ok(_)) { n += 1 }
+                    }
+                }
+            }
+            num(n.to_f64())
+        }
+        .Countblank => {
+            let v = eval(b, mut c, nodes, args[0])
+            let (rows, cols) = v.size(b)
+            let full: u64 = 0
+            v.each(b) { x => if !(x is .Empty) && !(x is .Text(s) && s.is_empty()) { full += 1 } }
+            num((rows.to_u64() * cols.to_u64() - full).to_f64())
+        }
+        .Large | .Small => {
+            let ns: Vec<f64> = []
+            if numbers_in(b, eval(b, mut c, nodes, args[0]), mut ns) is .Some(e) { return bad(e) }
+            let s = sorted(ns)
+            let k = eval(b, mut c, nodes, args[1])
+            lift1(b, c, k) { x =>
+                match x.number() {
+                    .Err(e) => .Bad(e)
+                    .Ok(n) => {
+                        let i = std.f64.ceil(n)
+                        if i < 1.0 || i > s.len().to_f64() { .Bad(.Num) } else { .Num(if f is .Small { s[i.to_u64() - 1] } else { s[s.len() - i.to_u64()] }) }
+                    }
+                }
+            }
+        }
+        .Percentile | .PercentileInc | .Quartile | .QuartileInc => {
+            let ns: Vec<f64> = []
+            if numbers_in(b, eval(b, mut c, nodes, args[0]), mut ns) is .Some(e) { return bad(e) }
+            match one(b, mut c, nodes, args[1]).number() {
+                .Err(e) => bad(e)
+                .Ok(k) => percentile(ns, if f is .Quartile || f is .QuartileInc { std.f64.floor(k) / 4.0 } else { k })
+            }
+        }
+        .Rank | .RankEq => {
+            let ns: Vec<f64> = []
+            if numbers_in(b, eval(b, mut c, nodes, args[1]), mut ns) is .Some(e) { return bad(e) }
+            let .Ok(up) = arg_num(b, mut c, nodes, args, 2, 0.0) else { return bad(.Value) }
+            match one(b, mut c, nodes, args[0]).number() {
+                .Err(e) => bad(e)
+                .Ok(n) => {
+                    let place: u64 = 1
+                    let found = false
+                    for x in ns {
+                        if x == n { found = true } else if (x < n) == (up != 0.0) { place += 1 }
+                    }
+                    if found { num(place.to_f64()) } else { bad(.Na) }
+                }
+            }
+        }
+        .Subtotal | .Aggregate => {
+            let kind = match one(b, mut c, nodes, args[0]).number() { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let option: i64 = 0
+            if f is .Aggregate { option = match one(b, mut c, nodes, args[1]).number() { .Ok(n) => whole(n), .Err(e) => return bad(e) } }
+            let from: u64 = if f is .Aggregate { 2 } else { 1 }
+            let hide = if f is .Aggregate { option == 1 || option == 3 || option == 5 || option == 7 } else { kind > 100 }
+            let skip_errors = f is .Aggregate && (option == 2 || option == 3 || option == 6 || option == 7)
+            if f is .Subtotal && kind > 100 { kind -= 100 }
+            let ns: Vec<f64> = []
+            let filled: u64 = 0
+            let last = args.len()
+            let k = 0.0
+            if f is .Aggregate && kind >= 14 {
+                if args.len() < 4 { return bad(.Value) }
+                last = 3
+                k = match one(b, mut c, nodes, args[3]).number() { .Ok(n) => n, .Err(e) => return bad(e) }
+            }
+            for i in from..last {
+                let v = eval(b, mut c, nodes, args[i])
+                if v is .Cells { sheet, area } {
+                    let s = b.sheets[sheet]
+                    for r in area.r0..std.num.min(area.r1 + 1, s.rows.len().to_u32()) {
+                        // Rows that a filter hides never count.
+                        if s.hides(r.to_u64()) && (hide || s.filtered(r)) { continue }
+                        for x in s.line(r.to_u64(), area.c0.to_u64(), std.num.max(std.num.min(area.c1.to_u64() + 1, s.used().1.to_u64()), area.c0.to_u64())) {
+                            if x.f != 0 && x.f & FILLED == 0 {
+                                let src = s.forms[x.f.to_u64() - 1].src
+                                if src.starts_with("SUBTOTAL(") || src.starts_with("AGGREGATE(") { continue }
+                            }
+                            match x.v {
+                                .Num(n) => {
+                                    ns.push(n)
+                                    filled += 1
+                                }
+                                .Empty => {}
+                                .Bad(e) => if !skip_errors { if kind == 3 { filled += 1 } else if kind != 2 { return bad(e) } }
+                                _ => filled += 1
+                            }
+                        }
+                    }
+                } else {
+                    let cells = v.cells(b)
+                    for x in cells {
+                        match x { .Num(n) => { ns.push(n); filled += 1 }, .Bad(e) => if !skip_errors { return bad(e) }, _ => {} }
+                    }
+                }
+            }
+            if f is .Aggregate && kind >= 14 {
+                let s = sorted(ns)
+                if kind == 16 { return percentile(ns, k) }
+                if kind == 17 { return percentile(ns, k / 4.0) }
+                if k < 1.0 || k > s.len().to_f64() || kind > 17 { return bad(.Num) }
+                return num(if kind == 15 { s[whole(k).to_u64() - 1] } else { s[s.len() - whole(k).to_u64()] })
+            }
+            aggregate(kind, ns, filled)
+        }
+        .Sumproduct => {
+            let vals: Vec<Val> = []
+            for a in args { vals.push(eval(b, mut c, nodes, a)) }
+            let (rows, cols) = vals[0].size(b)
+            for v in vals { if v.size(b) != (rows, cols) { return bad(.Value) } }
+            let parts: Vec<f64> = []
+            for i in 0..rows {
+                for j in 0..cols {
+                    let p = 1.0
+                    for v in vals {
+                        match v.at(b, i, j) { .Num(n) => p *= n, .Bad(e) => return bad(e), _ => p = 0.0 }
+                    }
+                    parts.push(p)
+                }
+            }
+            num(total(parts))
+        }
+        .Correl | .Slope | .Intercept | .Forecast | .ForecastLinear => {
+            let first: u64 = if f is .Forecast || f is .ForecastLinear { 1 } else { 0 }
+            let ys = eval(b, mut c, nodes, args[first])
+            let xs = eval(b, mut c, nodes, args[first + 1])
+            match pairs(b, xs, ys) {
+                .Err(e) => bad(e)
+                .Ok(p) => {
+                    let mx = mean(p.0)
+                    let my = mean(p.1)
+                    let xy = 0.0
+                    let xx = 0.0
+                    let yy = 0.0
+                    for i in 0..p.0.len() {
+                        xy += (p.0[i] - mx) * (p.1[i] - my)
+                        xx += (p.0[i] - mx) * (p.0[i] - mx)
+                        yy += (p.1[i] - my) * (p.1[i] - my)
+                    }
+                    if xx == 0.0 { return bad(.Div) }
+                    match f {
+                        .Correl => if yy == 0.0 { bad(.Div) } else { num(xy / std.f64.sqrt(xx * yy)) }
+                        .Slope => num(xy / xx)
+                        .Intercept => num(my - xy / xx * mx)
+                        _ => match one(b, mut c, nodes, args[0]).number() { .Ok(x) => num(my + xy / xx * (x - mx)), .Err(e) => bad(e) }
+                    }
+                }
+            }
+        }
+        .Rand => num(random(mut c))
+        .Randbetween => {
+            let .Ok(lo) = one(b, mut c, nodes, args[0]).number() else { return bad(.Value) }
+            let .Ok(hi) = one(b, mut c, nodes, args[1]).number() else { return bad(.Value) }
+            let from = std.f64.ceil(lo)
+            let to = std.f64.floor(hi)
+            if to < from { bad(.Num) } else { num(from + std.f64.floor(random(mut c) * (to - from + 1.0))) }
+        }
+
+        // Conditions
+        .Countif | .Countifs => {
+            let n: u64 = 0
+            let none = matching(b, mut c, nodes, args, 0) { _, _ => n += 1 }
+            if none is .Some(e) { return bad(e) }
+            num(n.to_f64())
+        }
+        .Sumif | .Averageif | .Sumifs | .Averageifs | .Maxifs | .Minifs => {
+            let after = f is .Sumif || f is .Averageif
+            let what = if !after { eval(b, mut c, nodes, args[0]) } else if args.len() > 2 { eval(b, mut c, nodes, args[2]) } else { eval(b, mut c, nodes, args[0]) }
+            let tests: Vec<u32> = if after { [args[0], args[1]] } else { args.slice(1, args.len()) }
+            let ns: Vec<f64> = []
+            let wrong: Option<Fault> = .None
+            let none = matching(b, mut c, nodes, tests, 0) { r, k =>
+                match beside(b, what, r, k) { .Num(n) => ns.push(n), .Bad(e) => if wrong is .None { wrong = .Some(e) }, _ => {} }
+            }
+            if none is .Some(e) { return bad(e) }
+            if wrong is .Some(e) { return bad(e) }
+            match f { .Sumif | .Sumifs => num(total(ns)), .Averageif | .Averageifs => aggregate(1, ns, 0), .Maxifs => aggregate(4, ns, 0), _ => aggregate(5, ns, 0) }
+        }
+
+        // Lookups
+        .Vlookup | .Hlookup => {
+            let key = one(b, mut c, nodes, args[0])
+            if key is .Bad(e) { return bad(e) }
+            let table = eval(b, mut c, nodes, args[1])
+            let at = match one(b, mut c, nodes, args[2]).number() { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let near = match arg_truth(b, mut c, nodes, args, 3, true) { .Ok(x) => x, .Err(e) => return bad(e) }
+            let (rows, cols) = table.size(b)
+            let v = f is .Vlookup
+            if at < 1 { return bad(.Value) }
+            if at > (if v { cols } else { rows }).to_i64() { return bad(.Ref) }
+            let line = if v { part(b, table, 0, 0, rows, 1) } else { part(b, table, 0, 0, 1, cols) }
+            let n = if v { rows } else { cols }
+            let found = if near { seek_ordered(b, line, n, key, false) } else { seek(b, mut c, line, n, key, .Wild, false) }
+            match found {
+                .None => bad(.Na)
+                .Some(i) => .One(if v { beside(b, table, i, at.to_u32() - 1) } else { beside(b, table, at.to_u32() - 1, i) })
+            }
+        }
+        .Match | .Xmatch => {
+            let key = eval(b, mut c, nodes, args[0])
+            let line = eval(b, mut c, nodes, args[1])
+            let (rows, cols) = line.size(b)
+            if rows > 1 && cols > 1 { return bad(.Na) }
+            let n = rows * cols
+            let kind = match arg_num(b, mut c, nodes, args, 2, if f is .Match { 1.0 } else { 0.0 }) { .Ok(x) => whole(x), .Err(e) => return bad(e) }
+            let back = match arg_num(b, mut c, nodes, args, 3, 1.0) { .Ok(x) => x < 0.0, .Err(e) => return bad(e) }
+            let (kr, kc) = if c.blocks { key.size(b) } else { (1u32, 1u32) }
+            let cells: Vec<Value> = []
+            for i in 0..kr {
+                for j in 0..kc {
+                    let k = if c.blocks { key.at(b, i, j) } else { key.single(b, c.row, c.col) }
+                    if k is .Bad(e) {
+                        cells.push(.Bad(e))
+                        continue
+                    }
+                    let found = if f is .Match {
+                        if kind == 0 { seek(b, mut c, line, n, k, .Wild, false) } else { seek_ordered(b, line, n, k, kind < 0) }
+                    } else { seek(b, mut c, line, n, k, way_of(kind), back) }
+                    cells.push(match found { .Some(p) => .Num((p + 1).to_f64()), .None => .Bad(.Na) })
+                }
+            }
+            if cells.len() == 1 { .One(cells[0].clone()) } else { .Grid { rows: kr, cols: kc, cells } }
+        }
+        .Xlookup => {
+            let key = eval(b, mut c, nodes, args[0])
+            let line = eval(b, mut c, nodes, args[1])
+            let from = eval(b, mut c, nodes, args[2])
+            let (rows, cols) = line.size(b)
+            let (fr, fc) = from.size(b)
+            if (rows > 1 && cols > 1) || (cols == 1 && fr != rows) || (cols > 1 && fc != cols) { return bad(.Value) }
+            let kind = match arg_num(b, mut c, nodes, args, 4, 0.0) { .Ok(x) => whole(x), .Err(e) => return bad(e) }
+            let back = match arg_num(b, mut c, nodes, args, 5, 1.0) { .Ok(x) => x < 0.0, .Err(e) => return bad(e) }
+            let other = args.len() > 3 && !(nodes[args[3].to_u64()] is .Missing)
+            if is_one(key) || !c.blocks {
+                let k = key.single(b, c.row, c.col)
+                if k is .Bad(e) { return bad(e) }
+                return match seek(b, mut c, line, rows * cols, k, way_of(kind), back) {
+                    .Some(p) => if cols == 1 { part(b, from, p, 0, 1, fc) } else { part(b, from, 0, p, fr, 1) }
+                    .None => if other { eval(b, mut c, nodes, args[3]) } else { bad(.Na) }
+                }
+            }
+            let (kr, kc) = key.size(b)
+            let cells: Vec<Value> = []
+            // A column of keys may bring whole rows with it.
+            let wide = kc == 1 && cols == 1 && fc > 1
+            for i in 0..kr {
+                for j in 0..kc {
+                    let found = seek(b, mut c, line, rows * cols, key.at(b, i, j), way_of(kind), back)
+                    for m in 0..(if wide { fc } else { 1 }) {
+                        cells.push(match found {
+                            .Some(p) => if cols == 1 { from.at(b, p, m) } else { from.at(b, 0, p) }
+                            .None => if other { one(b, mut c, nodes, args[3]) } else { .Bad(.Na) }
+                        })
+                    }
+                }
+            }
+            .Grid { rows: kr, cols: if wide { fc } else { kc }, cells }
+        }
+        .Lookup => {
+            let key = one(b, mut c, nodes, args[0])
+            if key is .Bad(e) { return bad(e) }
+            let table = eval(b, mut c, nodes, args[1])
+            let (rows, cols) = table.size(b)
+            let down = rows >= cols
+            let line = if down { part(b, table, 0, 0, rows, 1) } else { part(b, table, 0, 0, 1, cols) }
+            let .Some(p) = seek_ordered(b, line, if down { rows } else { cols }, key, false) else { return bad(.Na) }
+            if args.len() > 2 {
+                let from = eval(b, mut c, nodes, args[2])
+                return .One(if from.size(b).0 > 1 { beside(b, from, p, 0) } else { beside(b, from, 0, p) })
+            }
+            .One(if down { beside(b, table, p, cols - 1) } else { beside(b, table, rows - 1, p) })
+        }
+        .Index => {
+            let v = eval(b, mut c, nodes, args[0])
+            let (rows, cols) = v.size(b)
+            let r = match arg_num(b, mut c, nodes, args, 1, 0.0) { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let k = match arg_num(b, mut c, nodes, args, 2, 0.0) { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            // With one number, a single row counts along its columns.
+            if args.len() < 3 && rows == 1 {
+                k = r
+                r = 1
+            }
+            if r < 0 || k < 0 { return bad(.Value) }
+            if r > rows.to_i64() || k > cols.to_i64() { return bad(.Ref) }
+            part(b, v, if r == 0 { 0 } else { r.to_u32() - 1 }, if k == 0 { 0 } else { k.to_u32() - 1 }, if r == 0 { rows } else { 1 }, if k == 0 { cols } else { 1 })
+        }
+        .Offset => {
+            let .Cells { sheet, area } = eval(b, mut c, nodes, args[0]) else { return bad(.Value) }
+            let dr = match arg_num(b, mut c, nodes, args, 1, 0.0) { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let dc = match arg_num(b, mut c, nodes, args, 2, 0.0) { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let h = match arg_num(b, mut c, nodes, args, 3, area.rows().to_f64()) { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let w = match arg_num(b, mut c, nodes, args, 4, area.cols().to_f64()) { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+            let r = area.r0.to_i64() + dr
+            let k = area.c0.to_i64() + dc
+            if h < 0 { r += h + 1; h = 0 - h }
+            if w < 0 { k += w + 1; w = 0 - w }
+            if h == 0 || w == 0 || r < 0 || k < 0 || r + h > MAX_ROWS.to_i64() || k + w > MAX_COLS.to_i64() { return bad(.Ref) }
+            let to = Area { r0: r.to_u32(), c0: k.to_u32(), r1: (r + h - 1).to_u32(), c1: (k + w - 1).to_u32() }
+            need(b, mut c, sheet, to)
+            .Cells { sheet, area: to }
+        }
+        .Indirect => {
+            let text = one(b, mut c, nodes, args[0])
+            if text is .Bad(e) { return bad(e) }
+            let p = parse_formula(text.text(), b.sheets[c.sheet].id, b.scope())
+            if p.wrong is .Some(_) || p.nodes.is_empty() { return bad(.Ref) }
+            match p.nodes[p.root.to_u64()] {
+                .Cells { sheet, area } => match b.index(sheet) {
+                    .Some(i) => {
+                        need(b, mut c, i, area)
+                        .Cells { sheet: i, area }
+                    }
+                    .None => bad(.Ref)
+                }
+                _ => bad(.Ref)
+            }
+        }
+        .Row | .Column => {
+            if args.is_empty() { return num(if f is .Row { c.row + 1 } else { c.col + 1 }.to_f64()) }
+            let .Cells { area, .. } = eval(b, mut c, nodes, args[0]) else { return bad(.Value) }
+            let cells: Vec<Value> = []
+            if f is .Row {
+                for r in area.r0..area.r1 + 1 { cells.push(.Num((r + 1).to_f64())) }
+            } else { for k in area.c0..area.c1 + 1 { cells.push(.Num((k + 1).to_f64())) } }
+            if cells.len() == 1 { return .One(cells[0].clone()) }
+            let n = cells.len().to_u32()
+            if f is .Row { .Grid { rows: n, cols: 1, cells } } else { .Grid { rows: 1, cols: n, cells } }
+        }
+        .Rows | .Columns => {
+            let v = eval(b, mut c, nodes, args[0])
+            if v is .Cells { area, .. } { return num(if f is .Rows { area.rows() } else { area.cols() }.to_f64()) }
+            num(if f is .Rows { v.size(b).0 } else { v.size(b).1 }.to_f64())
+        }
+        .Isformula => {
+            let .Cells { sheet, area } = eval(b, mut c, nodes, args[0]) else { return bad(.Value) }
+            yes(b.sheets[sheet].formula(area.r0, area.c0) is .Some(_))
+        }
+
+        // Texts
+        .Concat | .Concatenate => {
+            let s = ""
+            let wrong: Option<Fault> = .None
+            for a in args {
+                let v = eval(b, mut c, nodes, a)
+                if f is .Concatenate && !is_one(v) { v = .One(v.single(b, c.row, c.col)) }
+                v.each(b) { x => if x is .Bad(e) { if wrong is .None { wrong = .Some(e) } } else { s.push(x.text()) } }
+            }
+            if wrong is .Some(e) { bad(e) } else { .One(.Text(s)) }
+        }
+        .Textjoin => {
+            let by = one(b, mut c, nodes, args[0]).text()
+            let skip = match one(b, mut c, nodes, args[1]).truth() { .Ok(x) => x, .Err(e) => return bad(e) }
+            let s = ""
+            let first = true
+            for i in 2..args.len() {
+                let v = eval(b, mut c, nodes, args[i])
+                let cells = v.cells(b)
+                for x in cells {
+                    if x is .Bad(e) { return bad(e) }
+                    let t = x.text()
+                    if skip && t.is_empty() { continue }
+                    if !first { s.push(by) }
+                    first = false
+                    s.push(t)
+                }
+            }
+            .One(.Text(s))
+        }
+        .Textsplit => {
+            let s = one(b, mut c, nodes, args[0]).text()
+            let by_col = one(b, mut c, nodes, args[1]).text()
+            let by_row = if args.len() > 2 { one(b, mut c, nodes, args[2]).text() } else { "" }
+            let lines: Vec<Vec<str>> = []
+            let cols: u64 = 1
+            let rows = split_text(s, by_row)
+            for l in rows {
+                let parts = split_text(l, by_col)
+                cols = std.num.max(cols, parts.len())
+                lines.push(parts)
+            }
+            let cells: Vec<Value> = []
+            for l in lines { for j in 0..cols { cells.push(if j < l.len() { .Text(l[j].clone()) } else { .Bad(.Na) }) } }
+            .Grid { rows: lines.len().to_u32(), cols: cols.to_u32(), cells }
+        }
+
+        // Days
+        .Now => num(b.now)
+        .Today => num(std.f64.floor(b.now))
+        .Networkdays | .Workday => {
+            let .Ok(from) = one(b, mut c, nodes, args[0]).number() else { return bad(.Value) }
+            let .Ok(to) = one(b, mut c, nodes, args[1]).number() else { return bad(.Value) }
+            let holidays: Vec<f64> = []
+            if args.len() > 2 && numbers_in(b, eval(b, mut c, nodes, args[2]), mut holidays) is .Some(e) { return bad(e) }
+            let day = std.f64.floor(from)
+            if day < 0.0 || std.f64.abs(to) > 3e6 { return bad(.Num) }
+            if f is .Workday {
+                let left = std.f64.trunc(to)
+                let by = if left < 0.0 { -1.0 } else { 1.0 }
+                while left != 0.0 {
+                    day += by
+                    if day < 0.0 || day > 2_958_465.0 { return bad(.Num) }
+                    if is_work(day, holidays) { left -= by }
+                }
+                return num(day)
+            }
+            let end = std.f64.floor(to)
+            let sign = if end < day { -1.0 } else { 1.0 }
+            let lo = std.f64.min(day, end)
+            let hi = std.f64.max(day, end)
+            let n: f64 = 0.0
+            while lo <= hi {
+                if is_work(lo, holidays) { n += 1.0 }
+                lo += 1.0
+            }
+            num(n * sign)
+        }
+
+        // Money
+        .Npv => {
+            let rate = match one(b, mut c, nodes, args[0]).number() { .Ok(n) => n, .Err(e) => return bad(e) }
+            match gather(b, mut c, nodes, args, 1) { .Ok(ns) => num(net_value(rate, ns) / (1.0 + rate)), .Err(e) => bad(e) }
+        }
+        .Irr => {
+            let ns: Vec<f64> = []
+            if numbers_in(b, eval(b, mut c, nodes, args[0]), mut ns) is .Some(e) { return bad(e) }
+            let .Ok(guess) = arg_num(b, mut c, nodes, args, 1, 0.1) else { return bad(.Value) }
+            solve(guess) { r => net_value(r, ns) }
+        }
+        .Xnpv | .Xirr => {
+            let first: u64 = if f is .Xnpv { 1 } else { 0 }
+            let ns: Vec<f64> = []
+            let days: Vec<f64> = []
+            if numbers_in(b, eval(b, mut c, nodes, args[first]), mut ns) is .Some(e) { return bad(e) }
+            if numbers_in(b, eval(b, mut c, nodes, args[first + 1]), mut days) is .Some(e) { return bad(e) }
+            if ns.len() != days.len() || ns.is_empty() { return bad(.Num) }
+            if f is .Xnpv { return match one(b, mut c, nodes, args[0]).number() { .Ok(r) => num(net_value_at(r, ns, days)), .Err(e) => bad(e) } }
+            let .Ok(guess) = arg_num(b, mut c, nodes, args, 2, 0.1) else { return bad(.Value) }
+            solve(guess) { r => net_value_at(r, ns, days) }
+        }
+
+        // Blocks
+        .Sequence => {
+            let .Ok(rows) = arg_num(b, mut c, nodes, args, 0, 1.0) else { return bad(.Value) }
+            let .Ok(cols) = arg_num(b, mut c, nodes, args, 1, 1.0) else { return bad(.Value) }
+            let .Ok(start) = arg_num(b, mut c, nodes, args, 2, 1.0) else { return bad(.Value) }
+            let .Ok(by) = arg_num(b, mut c, nodes, args, 3, 1.0) else { return bad(.Value) }
+            if rows < 1.0 || cols < 1.0 || rows * cols > 2e6 { return bad(.Value) }
+            let cells: Vec<Value> = []
+            for i in 0..whole(rows) * whole(cols) { cells.push(.Num(start + by * i.to_f64())) }
+            .Grid { rows: whole(rows).to_u32(), cols: whole(cols).to_u32(), cells }
+        }
+        .Transpose => {
+            let v = eval(b, mut c, nodes, args[0])
+            let (rows, cols) = v.size(b)
+            let cells: Vec<Value> = []
+            for j in 0..cols { for i in 0..rows { cells.push(v.at(b, i, j)) } }
+            .Grid { rows: cols, cols: rows, cells }
+        }
+        .Filter => {
+            let v = eval(b, mut c, nodes, args[0])
+            let keep = eval(b, mut c, nodes, args[1])
+            let (rows, cols) = v.size(b)
+            let (kr, kc) = keep.size(b)
+            let by_col = kr == 1 && kc == cols && !(kc == 1 && rows == 1) && rows != kr
+            if !by_col && (kc != 1 || kr != rows) { return bad(.Value) }
+            let places: Vec<u32> = []
+            for i in 0..(if by_col { cols } else { rows }) {
+                match (if by_col { keep.at(b, 0, i) } else { keep.at(b, i, 0) }).truth() { .Ok(true) => places.push(i), .Ok(false) => {}, .Err(e) => return bad(e) }
+            }
+            if places.is_empty() { return if args.len() > 2 { eval(b, mut c, nodes, args[2]) } else { bad(.Na) } }
+            pick(b, v, places, by_col)
+        }
+        .Sort => {
+            let v = eval(b, mut c, nodes, args[0])
+            let (rows, cols) = v.size(b)
+            let .Ok(at) = arg_num(b, mut c, nodes, args, 1, 1.0) else { return bad(.Value) }
+            let .Ok(way) = arg_num(b, mut c, nodes, args, 2, 1.0) else { return bad(.Value) }
+            let .Ok(by_col) = arg_truth(b, mut c, nodes, args, 3, false) else { return bad(.Value) }
+            let n = if by_col { cols } else { rows }
+            if at < 1.0 || at > (if by_col { rows } else { cols }).to_f64() { return bad(.Value) }
+            let k = whole(at).to_u32() - 1
+            let keys: Vec<Value> = []
+            for i in 0..n { keys.push(if by_col { v.at(b, k, i) } else { v.at(b, i, k) }) }
+            pick(b, v, order_of([keys], [way < 0.0], n.to_u64()), by_col)
+        }
+        .Sortby => {
+            let v = eval(b, mut c, nodes, args[0])
+            let rows = v.size(b).0
+            let keys: Vec<Vec<Value>> = []
+            let falling: Vec<bool> = []
+            let i: u64 = 1
+            while i < args.len() {
+                let by = eval(b, mut c, nodes, args[i]).cells(b)
+                if by.len() != rows.to_u64() { return bad(.Value) }
+                keys.push(by)
+                let .Ok(way) = arg_num(b, mut c, nodes, args, i + 1, 1.0) else { return bad(.Value) }
+                falling.push(way < 0.0)
+                i += 2
+            }
+            pick(b, v, order_of(keys, falling, rows.to_u64()), false)
+        }
+        .Unique => {
+            let v = eval(b, mut c, nodes, args[0])
+            let (rows, cols) = v.size(b)
+            let .Ok(by_col) = arg_truth(b, mut c, nodes, args, 1, false) else { return bad(.Value) }
+            let .Ok(once) = arg_truth(b, mut c, nodes, args, 2, false) else { return bad(.Value) }
+            let seen: Map<str, u32> = Map.new()
+            let firsts: Vec<u32> = []
+            let counts: Vec<u32> = []
+            for i in 0..(if by_col { cols } else { rows }) {
+                let k = ""
+                for j in 0..(if by_col { rows } else { cols }) {
+                    k.push(key_of(if by_col { v.at(b, j, i) } else { v.at(b, i, j) }))
+                    k.push("\u{1f}")
+                }
+                if seen.lookup(k) is .Some(p) { counts[p.to_u64()] += 1 } else {
+                    seen.put(k, firsts.len().to_u32())
+                    firsts.push(i)
+                    counts.push(1)
+                }
+            }
+            if once {
+                let only: Vec<u32> = []
+                for i in 0..firsts.len() { if counts[i] == 1 { only.push(firsts[i]) } }
+                firsts = only
+            }
+            pick(b, v, firsts, by_col)
+        }
+        .Take | .Drop => {
+            let v = eval(b, mut c, nodes, args[0])
+            let (rows, cols) = v.size(b)
+            let take = f is .Take
+            let .Ok(r) = arg_num(b, mut c, nodes, args, 1, if take { rows.to_f64() } else { 0.0 }) else { return bad(.Value) }
+            let .Ok(k) = arg_num(b, mut c, nodes, args, 2, if take { cols.to_f64() } else { 0.0 }) else { return bad(.Value) }
+            let (r0, nr) = some_of(rows, whole(r), take)
+            let (c0, nc) = some_of(cols, whole(k), take)
+            if nr == 0 || nc == 0 { return bad(.Value) }
+            part(b, v, r0, c0, nr, nc)
+        }
+        .Choosecols => {
+            let v = eval(b, mut c, nodes, args[0])
+            let cols = v.size(b).1.to_i64()
+            let places: Vec<u32> = []
+            for i in 1..args.len() {
+                let list = eval(b, mut c, nodes, args[i]).cells(b)
+                for x in list {
+                    let n = match x.number() { .Ok(n) => whole(n), .Err(e) => return bad(e) }
+                    if n == 0 || n > cols || n < 0 - cols { return bad(.Value) }
+                    places.push((if n < 0 { cols + n } else { n - 1 }).to_u32())
+                }
+            }
+            pick(b, v, places, true)
+        }
+        .Hstack | .Vstack => {
+            let vals: Vec<Val> = []
+            let across: u32 = 0
+            let along: u32 = 0
+            for a in args {
+                let v = eval(b, mut c, nodes, a)
+                let (rows, cols) = v.size(b)
+                across = std.num.max(across, if f is .Vstack { cols } else { rows })
+                along += if f is .Vstack { rows } else { cols }
+                vals.push(v)
+            }
+            let cells: Vec<Value> = []
+            if f is .Vstack {
+                for v in vals {
+                    let (rows, cols) = v.size(b)
+                    for i in 0..rows { for j in 0..across { cells.push(if j < cols { v.at(b, i, j) } else { .Bad(.Na) }) } }
+                }
+                return .Grid { rows: along, cols: across, cells }
+            }
+            for i in 0..across {
+                for v in vals {
+                    let (rows, cols) = v.size(b)
+                    for j in 0..cols { cells.push(if i < rows { v.at(b, i, j) } else { .Bad(.Na) }) }
+                }
+            }
+            .Grid { rows: across, cols: along, cells }
+        }
+        _ => bad(.Name)
+    }
+}
+
+priv fn way_of(kind: i64) -> Way { if kind == -1 { .Smaller } else if kind == 1 { .Larger } else if kind == 2 { .Wild } else { .Exact } }
+
+/// Where to begin and how many to take of `n`, from the start or, below 0, from the end.
+priv fn some_of(n: u32, k: i64, take: bool) -> (u32, u32) {
+    let size = std.num.min(if k < 0 { 0 - k } else { k }, n.to_i64()).to_u32()
+    if take { return if k < 0 { (n - size, size) } else { (0, size) } }
+    if k < 0 { (0, n - size) } else { (size, n - size) }
+}
+
+priv fn split_text(s: str, by: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if by.is_empty() {
+        out.push(s.clone())
+        return out
+    }
+    for p in s.split(by) { out.push(p.clone()) }
+    out
+}

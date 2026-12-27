@@ -1,0 +1,734 @@
+/// The tools that an AI agent has. Each call that changes something is one step that can be undone.
+namespace bloodsheet
+
+/// A file that is open.
+pub struct Doc { pub id: u64, pub path: str = "", pub kind: Kind = .Xlsx, pub book: Book, pub time: i64 = 0, pub title: str }
+
+pub struct Desk {
+    pub docs: Vec<Doc> = []
+    pub next: u64 = 1
+    pub day_first: bool = false
+    /// The document in front, by its id.
+    pub front: u64 = 0
+}
+
+pub fn Desk.index(d: Desk, id: u64) -> Option<u64> {
+    for i in 0..d.docs.len() { if d.docs[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Desk.new_doc(mut d: Desk) -> u64 needs { std.sys.Clock } {
+    let b = Book.new()
+    b.now = now_serial()
+    b.day_first = d.day_first
+    let n: u64 = 1
+    let title = "Untitled"
+    loop {
+        let taken = false
+        for x in d.docs { if x.title == title { taken = true } }
+        if !taken { break }
+        n += 1
+        title = "Untitled ${n}"
+    }
+    let id = d.next
+    d.next += 1
+    d.docs.push(Doc { id, book: move b, title })
+    d.front = id
+    id
+}
+
+/// Opens a file, or finds it among those that are open.
+pub fn Desk.open(mut d: Desk, path: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } {
+    let full = match try std.sys.Fs.resolve(path) { .Ok(p) => p, .Err(_) => path.clone() }
+    for x in d.docs {
+        if x.path == full {
+            d.front = x.id
+            return .Ok(x.id)
+        }
+    }
+    let time = file_time(full)
+    let book = match open_file(full, d.day_first) { .Ok(b) => b, .Err(e) => return .Err(e) }
+    let id = d.next
+    d.next += 1
+    d.docs.push(Doc { id, kind: kind_of(full) ?? .Csv, book: move book, time, title: file_name(full), path: full })
+    d.front = id
+    .Ok(id)
+}
+
+/// Saves a document to its own file, or to another that is its own from then on. A CSV file that
+/// cannot hold all of the document is a copy: the document keeps its own file.
+pub fn Desk.save(mut d: Desk, i: u64, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let to = if path.is_empty() { d.docs[i].path.clone() } else { path.clone() }
+    if to.is_empty() { return .Some("This document has no file yet: give a path.") }
+    let kind = kind_of(to) ?? return .Some("The name has to end with .xlsx, .csv or .tsv.")
+    let copy = kind != .Xlsx && to != d.docs[i].path && d.docs[i].book.csv_loss() is .Some(_)
+    let saved = d.docs[i].book.saved
+    let plain_ = d.docs[i].book.csv is .None
+    if save_file(mut d.docs[i].book, to, kind) is .Some(e) { return .Some(e) }
+    if copy {
+        d.docs[i].book.saved = saved
+        if plain_ { d.docs[i].book.csv = .None }
+        return .None
+    }
+    let full = match try std.sys.Fs.resolve(to) { .Ok(p) => p, .Err(_) => to }
+    d.docs[i].time = file_time(full)
+    d.docs[i].kind = kind
+    d.docs[i].title = file_name(full)
+    d.docs[i].path = full
+    .None
+}
+
+pub fn agent_guide() -> str {
+    let names: Vec<str> = []
+    for f in FUNCTIONS { names.push(f.name.clone()) }
+    "Bloodsheet is a spreadsheet editor for XLSX and CSV files on this computer. Edits show in its window at once, and the person can undo each call with Command-Z. Cells are named as in Excel: B2, A1:C9, A:A, 3:3. Use formulas for all that can be calculated, so that the sheet stays live. Nothing goes to the disk before save_document. A CSV file has one sheet and holds only values. Dates that a person types go by the region of the computer; 2026-03-01 always works. Functions: ${std.text.join(names, ", ")}."
+}
+
+priv const DOC_: str = r#""document":{"type":"string","description":"The document's id from list_documents, or its file name. Default: the one in front."},"sheet":{"type":"string","description":"The sheet's name. Default: the one on screen."}"#
+
+priv fn tool(name: str, about: str, reads: bool, destroys: bool, props: str, required: str) -> str {
+    let hint: str = if reads { r#""readOnlyHint":true"# } else if destroys { r#""readOnlyHint":false,"destructiveHint":true"# } else { r#""readOnlyHint":false,"destructiveHint":false"# }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\":\"${name}\",\"description\":")
+    std.json.push_str(mut out, about)
+    out.push_str(",\"inputSchema\":{\"type\":\"object\",\"properties\":{${props}},\"required\":[${required}],\"additionalProperties\":false},\"annotations\":{${hint},\"openWorldHint\":false}}")
+    out.into_str_lossy()
+}
+
+/// What each tool is for and what it takes, as MCP lists them.
+pub fn agent_tools() -> str {
+    let d = DOC_.clone()
+    let list: Vec<str> = []
+    list.push(tool("list_documents", "List the open documents: id, name, path, sheets with their used range, unsaved changes, and which one is in front.", true, false, "", ""))
+    list.push(tool("open_document", "Open an XLSX, CSV or TSV file in Bloodsheet and show it.", false, false, r#""path":{"type":"string","description":"The full path of the file."}"#, "\"path\""))
+    list.push(tool("create_document", "Make a new empty document with one sheet. It has no file until save_document gives it a path.", false, false, r#""sheet":{"type":"string","description":"The name of its sheet. Default: Sheet1."}"#, ""))
+    list.push(tool("read_range", "Read cells. `rows` holds what each cell shows. `inputs` holds the formula or exact input of cells where that differs. A large range comes in parts: read `next` for more.", true, false, "${d},${r#""range":{"type":"string","description":"Such as A1:D20. Default: all cells in use."},"looks":{"type":"boolean","description":"Also return the formatting of cells. Default: false."}"#}", ""))
+    list.push(tool("write_cells", "Write a block of cells, as if typed. Returns the results of the formulas in it, and errors.", false, false, "${d},${r#""start":{"type":"string","description":"The top left cell of the block, such as B2."},"rows":{"type":"array","items":{"type":"array","items":{"type":["string","number","boolean","null"]}},"description":"Rows of cells. \"=SUM(B2:B9)\" is a formula; \"$1,200\", \"12%\" and \"2026-03-01\" also set the number format. Start a text with ' to keep it as text. null leaves a cell as it is and \"\" empties it."}"#}", "\"start\",\"rows\""))
+    list.push(tool("format_cells", "Change how cells look. Only the properties that are given change.", false, false, "${d},${r##""range":{"type":"string","description":"Such as A1:D1, B:B or 1:1. Several with commas between."},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strike":{"type":"boolean"},"wrap":{"type":"boolean","description":"Break long texts into lines."},"align":{"enum":["auto","left","center","right"]},"vertical":{"enum":["bottom","middle","top"]},"color":{"type":"string","description":"Text color as #RRGGBB, or \"auto\"."},"fill":{"type":"string","description":"Background color as #RRGGBB, or \"none\"."},"borders":{"type":"array","items":{"enum":["left","right","top","bottom"]},"description":"The lines that each cell has. [] takes all away."},"size":{"type":"number","description":"Text size in points, 0 for the usual one."},"number_format":{"type":"string","description":"An Excel number format such as 0.00, #,##0, 0.0%, $#,##0.00, yyyy-mm-dd, @ for text, or General."}"##}", "\"range\""))
+    list.push(tool("insert_rows_or_columns", "Insert empty rows or columns. Formulas follow the cells that they name.", false, false, "${d},${r#""at":{"type":"string","description":"A row number such as 3 or a column letter such as C. The new ones go before it."},"count":{"type":"integer","minimum":1,"description":"Default: 1."}"#}", "\"at\""))
+    list.push(tool("delete_rows_or_columns", "Delete whole rows or columns with all that is in them.", false, true, "${d},${r#""at":{"type":"string","description":"The first to delete: a row number such as 3 or a column letter such as C."},"count":{"type":"integer","minimum":1,"description":"Default: 1."}"#}", "\"at\""))
+    list.push(tool("sort_range", "Sort the rows of a range by one or more columns.", false, false, "${d},${r#""range":{"type":"string","description":"The rows to sort without a header, such as A2:D20. Default: all rows in use below the header."},"by":{"type":"array","minItems":1,"items":{"type":"object","properties":{"column":{"type":"string","description":"Such as C."},"descending":{"type":"boolean"}},"required":["column"],"additionalProperties":false}}"#}", "\"by\""))
+    list.push(tool("filter_rows", "Show only the rows where a column holds one of these values, and hide the others. Without `values` the filter goes away and all rows show.", false, false, "${d},${r#""range":{"type":"string","description":"The table with its header row. Default: the cells in use."},"column":{"type":"string","description":"Such as C."},"values":{"type":"array","items":{"type":"string"},"description":"What the cells to keep show."}"#}", ""))
+    list.push(tool("update_layout", "Freeze rows and columns, set widths and heights, hide columns, or merge cells.", false, false, "${d},${r#""freeze_rows":{"type":"integer","minimum":0,"description":"How many rows from the top stay in view."},"freeze_columns":{"type":"integer","minimum":0},"widths":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":2000},"description":"Points by column, such as {\"A\": 180}. The usual width is 80. 0 hides a column."},"heights":{"type":"object","additionalProperties":{"type":"number","minimum":0,"maximum":1000},"description":"Points by row number. 0 hides a row."},"merge":{"type":"string","description":"A range to make one cell of. A range with merged cells in it is taken apart."}"#}", ""))
+    list.push(tool("manage_sheets", "Add, rename, delete, duplicate, move, hide or show a sheet of a document.", false, true, "${d},${r#""action":{"enum":["add","rename","delete","duplicate","move","hide","show","select"]},"name":{"type":"string","description":"The new name, for add and rename."},"position":{"type":"integer","minimum":1,"description":"The place among the sheets from 1, for add and move."}"#}", "\"action\""))
+    list.push(tool("find", "Find cells that hold a text, in all sheets or one, and replace it if `replace` is given. Case does not count.", false, false, "${d},${r#""text":{"type":"string"},"replace":{"type":"string","description":"What to put in the place of the text."}"#}", "\"text\""))
+    list.push(tool("save_document", "Save a document to its file, or to another path. The end of the name tells the format: .xlsx, .csv or .tsv.", false, false, r#""document":{"type":"string","description":"The document's id or file name. Default: the one in front."},"path":{"type":"string","description":"The full path of the new file. Default: the file it came from."},"overwrite":{"type":"boolean","description":"Whether another file at that path may be replaced. Default: false."}"#, ""))
+    list.push(tool("undo", "Take back the last steps of a document, or make them again.", false, false, r#""document":{"type":"string","description":"The document's id or file name. Default: the one in front."},"steps":{"type":"integer","minimum":1,"description":"Default: 1."},"redo":{"type":"boolean","description":"Make steps again that were taken back. Default: false."}"#, ""))
+    "[${std.text.join(list, ",")}]"
+}
+
+pub fn is_tool(name: str) -> bool {
+    for t in ["list_documents", "open_document", "create_document", "read_range", "write_cells", "format_cells", "insert_rows_or_columns", "delete_rows_or_columns", "sort_range", "filter_rows", "update_layout", "manage_sheets", "find", "save_document", "undo"] {
+        if t == name { return true }
+    }
+    false
+}
+
+/// An argument that a tool does not have, with those that it has.
+priv fn strange(name: str, a: std.json.DocNode) -> Option<str> {
+    let list = (try std.json.Doc.parse(agent_tools())).ok() ?? return .None
+    let root = list.root()
+    let tools = root.elems()
+    while tools.next(root) is .Some(t) {
+        if (if t.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }) != name { continue }
+        let .Some(schema) = t.get("inputSchema") else { continue }
+        let .Some(props) = schema.get("properties") else { continue }
+        let given = a.fields()
+        while given.next(a) is .Some(f) {
+            let key = f.key_str()
+            if props.get(key) is .Some(_) { continue }
+            let names: Vec<str> = []
+            let all = props.fields()
+            while all.next(props) is .Some(p) { names.push(p.key_str()) }
+            return .Some("${name} has no argument “${key}”. It has: ${std.text.join(names, ", ")}.")
+        }
+    }
+    .None
+}
+
+/// The most cells that one read gives.
+priv const READ_LIMIT: u64 = 5_000
+/// The most cells that one call may write or change the look of, whole rows and columns aside.
+priv const EDIT_LIMIT: u64 = 500_000
+priv const REPORT_LIMIT: u64 = 100
+
+priv fn text_of(a: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(x) = a.get(key) else { return .None }
+    // Some agents write numbers where a text is wanted.
+    if x.as_str() is .Some(s) { return .Some(s) }
+    if x.as_f64() is .Some(n) { return .Some(plain(n)) }
+    .None
+}
+
+priv fn num_of(a: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(x) = a.get(key) else { return .None }
+    if x.as_f64() is .Some(n) { return .Some(n) }
+    if x.as_str() is .Some(s) { return try std.num.parse_f64(s) }
+    .None
+}
+
+priv fn bool_of(a: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(x) = a.get(key) else { return .None }
+    x.as_bool()
+}
+
+priv fn put_text(mut out: std.bytes.Bytes, key: str, v: str) {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) != '{' && out.byte(n - 1) != '[' { out.push_str(",") }
+    if !key.is_empty() {
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+    }
+    std.json.push_str(mut out, v)
+}
+
+priv fn put_raw(mut out: std.bytes.Bytes, key: str, v: str) {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) != '{' && out.byte(n - 1) != '[' { out.push_str(",") }
+    if !key.is_empty() {
+        std.json.push_str(mut out, key)
+        out.push_str(":")
+    }
+    out.push_str(v)
+}
+
+priv fn Desk.pick(d: Desk, a: std.json.DocNode) -> Result<u64, str> {
+    if d.docs.is_empty() { return .Err("No document is open. Use open_document or create_document first.") }
+    let .Some(want) = text_of(a, "document") else { return .Ok(d.index(d.front) ?? d.docs.len() - 1) }
+    for i in 0..d.docs.len() { if "${d.docs[i].id}" == want || d.docs[i].path == want { return .Ok(i) } }
+    let hits: Vec<u64> = []
+    for i in 0..d.docs.len() { if std.text.eq_ignore_ascii_case(d.docs[i].title, file_name(want)) { hits.push(i) } }
+    if hits.len() == 1 { return .Ok(hits[0]) }
+    .Err(if hits.is_empty() { "There is no open document ${want}. Use list_documents to see them." } else { "More than one document has the name ${want}. Use its id." })
+}
+
+priv fn pick_sheet(b: Book, a: std.json.DocNode) -> Result<u64, str> {
+    let .Some(want) = text_of(a, "sheet") else { return .Ok(b.active) }
+    if b.named(want) is .Some(i) { return .Ok(i) }
+    let names: Vec<str> = []
+    for s in b.sheets { names.push(s.name.clone()) }
+    .Err("There is no sheet ${want}. The sheets are: ${std.text.join(names, ", ")}.")
+}
+
+priv fn read_areas(t: str) -> Result<Vec<Area>, str> {
+    let out: Vec<Area> = []
+    for p in t.split(",") {
+        // A name of a sheet before the cells is not needed here.
+        let q = p.trim().clone()
+        if (try q.rfind("!")).ok() is .Some(i) { q = cut(q, i + 1, q.len()) }
+        match parse_area(q.replace("$$", "")) { .Some(a) => out.push(a), .None => return .Err("${q} is not a range. Write it as A1:D20, B:B or 3:3.") }
+    }
+    if out.is_empty() { .Err("The range is empty.") } else { .Ok(out) }
+}
+
+/// The place of a row such as `3`, or of a column such as `C`.
+priv fn read_line(t: str) -> Option<(bool, u32)> {
+    let s = t.trim()
+    if parse_area("${s}:${s}") is .Some(a) {
+        if a.r0 == 0 && a.r1 == MAX_ROWS - 1 { return .Some((false, a.c0)) }
+        return .Some((true, a.r0))
+    }
+    .None
+}
+
+priv fn read_color(t: str) -> Option<u32> {
+    let s = if t.starts_with("#") { cut(t, 1, t.len()) } else { t.clone() }
+    if s.len() != 6 { return .None }
+    let n: Option<u64> = try std.num.parse_u64_radix(s, 16)
+    if n is .Some(c) { .Some(0xff000000 | c.to_u32()) } else { .None }
+}
+
+priv fn used_name(s: Sheet) -> str {
+    let (rows, cols) = s.used()
+    if rows == 0 { "" } else { Area { r0: 0, c0: 0, r1: rows - 1, c1: cols - 1 }.name() }
+}
+
+/// The results of formulas and the errors in an area, for an agent to see what it did.
+priv fn report(b: Book, si: u64, a: Area, mut out: std.bytes.Bytes) {
+    let s = b.sheets[si]
+    let results = std.bytes.Bytes.new()
+    results.push_str("{")
+    let n: u64 = 0
+    for r in a.r0..std.num.min(a.r1.to_u64() + 1, s.rows.len()).to_u32() {
+        let row = s.row_at(r.to_u64())
+        if !row.may_count() { continue }
+        for c in a.c0..std.num.min(a.c1.to_u64() + 1, s.row_len(row)).to_u32() {
+            if s.formula(r, c) is .None || n >= REPORT_LIMIT { continue }
+            put_text(mut results, cell_name(r, c), b.shown_at(si, r, c))
+            n += 1
+        }
+    }
+    results.push_str("}")
+    if n > 0 { put_raw(mut out, "results", results.into_str_lossy()) }
+    // Errors anywhere in the document, which the change may have caused.
+    let bad_ = std.bytes.Bytes.new()
+    bad_.push_str("{")
+    n = 0
+    for x in b.sheets {
+        for f in x.forms {
+            if !f.live || n >= 20 { continue }
+            if x.value(f.row, f.col) is .Bad(e) {
+                put_text(mut bad_, "${quote_sheet(x.name)}!${cell_name(f.row, f.col)}", e.text())
+                n += 1
+            }
+        }
+    }
+    bad_.push_str("}")
+    if n > 0 { put_raw(mut out, "errors", bad_.into_str_lossy()) }
+}
+
+priv fn look_json(b: Book, st: Style) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("{")
+    if st.bold { put_raw(mut o, "bold", "true") }
+    if st.italic { put_raw(mut o, "italic", "true") }
+    if st.underline { put_raw(mut o, "underline", "true") }
+    if st.strike { put_raw(mut o, "strike", "true") }
+    if st.wrap { put_raw(mut o, "wrap", "true") }
+    if st.align > 0 { put_text(mut o, "align", match st.align { 1 => "left", 2 => "center", _ => "right" }) }
+    if st.valign > 0 { put_text(mut o, "vertical", if st.valign == 1 { "middle" } else { "top" }) }
+    if st.color != 0 { put_text(mut o, "color", "#${cut(hex_color(st.color), 2, 8)}") }
+    if st.fill != 0 { put_text(mut o, "fill", "#${cut(hex_color(st.fill), 2, 8)}") }
+    if st.size != 0 { put_raw(mut o, "size", plain(st.size.to_f64() / 2.0)) }
+    if st.lines != 0 {
+        let l: Vec<str> = []
+        for x in [(1u8, "left"), (2u8, "right"), (4u8, "top"), (8u8, "bottom")] { if st.lines & x.0 != 0 { l.push("\"${x.1}\"") } }
+        put_raw(mut o, "borders", "[${std.text.join(l, ",")}]")
+    }
+    if st.format != 0 { put_text(mut o, "number_format", b.formats[st.format.to_u64()].code) }
+    o.push_str("}")
+    o.into_str_lossy()
+}
+
+/// Runs a tool. The answer is a JSON text, or why it did not work.
+pub fn Desk.run(mut d: Desk, name: str, args: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } {
+    let doc = match try std.json.Doc.parse(if args.is_empty() { "{}" } else { args.clone() }) { .Ok(x) => x, .Err(_) => return .Err("The arguments are not JSON.") }
+    let a = doc.root()
+    if !a.is_object() { return .Err("The arguments have to be an object.") }
+    if strange(name, a) is .Some(e) { return .Err(e) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    if name == "list_documents" {
+        let list = std.bytes.Bytes.new()
+        list.push_str("[")
+        for x in d.docs {
+            let o = std.bytes.Bytes.new()
+            o.push_str("{")
+            put_text(mut o, "id", "${x.id}")
+            put_text(mut o, "name", x.title)
+            if !x.path.is_empty() { put_text(mut o, "path", x.path) }
+            put_raw(mut o, "unsaved", if x.book.changed() { "true" } else { "false" })
+            put_raw(mut o, "front", if x.id == d.front { "true" } else { "false" })
+            let sheets = std.bytes.Bytes.new()
+            sheets.push_str("[")
+            for i in 0..x.book.sheets.len() {
+                let s = std.bytes.Bytes.new()
+                s.push_str("{")
+                put_text(mut s, "name", x.book.sheets[i].name)
+                put_text(mut s, "used", used_name(x.book.sheets[i]))
+                if i == x.book.active { put_raw(mut s, "on_screen", "true") }
+                if x.book.sheets[i].hidden { put_raw(mut s, "hidden", "true") }
+                s.push_str("}")
+                put_raw(mut sheets, "", s.into_str_lossy())
+            }
+            sheets.push_str("]")
+            put_raw(mut o, "sheets", sheets.into_str_lossy())
+            o.push_str("}")
+            put_raw(mut list, "", o.into_str_lossy())
+        }
+        list.push_str("]")
+        put_raw(mut out, "documents", list.into_str_lossy())
+        out.push_str("}")
+        return .Ok(out.into_str_lossy())
+    }
+    if name == "open_document" {
+        let path = text_of(a, "path") ?? return .Err("Give the path of the file.")
+        if !path.starts_with("/") { return .Err("Give the full path of the file, from / on.") }
+        if d.open(path) is .Err(e) { return .Err("${path}: ${e}") }
+        return d.run("list_documents", "{}")
+    }
+    if name == "create_document" {
+        let id = d.new_doc()
+        let i = d.index(id) ?? 0
+        if text_of(a, "sheet") is .Some(n) {
+            if d.docs[i].book.sheet_name_error(n, .Some(0)) is .Some(e) { return .Err(e) }
+            d.docs[i].book.sheets[0].name = n
+        }
+        put_text(mut out, "document", "${id}")
+        put_text(mut out, "name", d.docs[i].title)
+        put_text(mut out, "sheet", d.docs[i].book.sheets[0].name)
+        out.push_str("}")
+        return .Ok(out.into_str_lossy())
+    }
+    let di = match d.pick(a) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if name == "save_document" {
+        let path = text_of(a, "path") ?? ""
+        if !path.is_empty() {
+            if !path.starts_with("/") { return .Err("Give the full path of the file, from / on.") }
+            let there: Option<bool> = try std.sys.Fs.exists(path)
+            if path != d.docs[di].path && there is .Some(true) && !(bool_of(a, "overwrite") ?? false) { return .Err("There is a file at ${path} already. Pass overwrite: true to replace it.") }
+        }
+        // Someone else may have written the file since it was read.
+        if path.is_empty() && !d.docs[di].path.is_empty() && file_time(d.docs[di].path) != d.docs[di].time && !(bool_of(a, "overwrite") ?? false) { return .Err("Another app changed ${d.docs[di].path} since it was opened. Pass overwrite: true to replace it.") }
+        let kind = kind_of(if path.is_empty() { d.docs[di].path } else { path })
+        let loss: Option<str> = if kind is .Some(.Xlsx) || kind is .None { .None } else { d.docs[di].book.csv_loss() }
+        if d.save(di, path) is .Some(e) { return .Err(e) }
+        put_text(mut out, "saved", if path.is_empty() { d.docs[di].path } else { path })
+        if loss is .Some(x) { put_text(mut out, "note", if path.is_empty() || path == d.docs[di].path { x } else { "${x} So this file is a copy, and the document itself is as it was." }) }
+        out.push_str("}")
+        return .Ok(out.into_str_lossy())
+    }
+    if name == "undo" {
+        let n = std.num.max((num_of(a, "steps") ?? 1.0).to_i64(), 1)
+        let again = bool_of(a, "redo") ?? false
+        let done: u64 = 0
+        for _ in 0..n {
+            if d.docs[di].book.unstep(again) is .None { break }
+            done += 1
+        }
+        put_raw(mut out, "steps", "${done}")
+        out.push_str("}")
+        return .Ok(out.into_str_lossy())
+    }
+    let si = match pick_sheet(d.docs[di].book, a) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let wrong = match name {
+        "read_range" => read_range(d.docs[di].book, si, a, mut out)
+        "find" => find_cells(mut d.docs[di].book, si, a, mut out)
+        _ => edit(mut d.docs[di].book, si, name, a, mut out)
+    }
+    if wrong is .Some(e) { return .Err(e) }
+    out.push_str("}")
+    .Ok(out.into_str_lossy())
+}
+
+priv fn read_range(b: Book, si: u64, a: std.json.DocNode, mut out: std.bytes.Bytes) -> Option<str> {
+    let s = b.sheets[si]
+    let (rows, cols) = s.used()
+    put_text(mut out, "sheet", s.name)
+    put_text(mut out, "used", used_name(s))
+    let area = Area { r0: 0, c0: 0, r1: std.num.max(rows, 1) - 1, c1: std.num.max(cols, 1) - 1 }
+    if text_of(a, "range") is .Some(t) {
+        match read_areas(t) { .Ok(l) => { if l.len() > 1 { return .Some("Read one range at a time.") }; area = l[0] }, .Err(e) => return .Some(e) }
+        if area.r1 == MAX_ROWS - 1 { area.r1 = std.num.max(std.num.max(rows, 1) - 1, area.r0) }
+        if area.c1 == MAX_COLS - 1 { area.c1 = std.num.max(std.num.max(cols, 1) - 1, area.c0) }
+    }
+    if area.cols().to_u64() > READ_LIMIT { return .Some("This range is too wide to read at once.") }
+    let last = area.r1
+    let fit = (READ_LIMIT / area.cols().to_u64()).to_u32()
+    if area.rows() > fit { area.r1 = area.r0 + fit - 1 }
+    put_text(mut out, "range", area.name())
+    let table = std.bytes.Bytes.new()
+    let inputs = std.bytes.Bytes.new()
+    let looks = std.bytes.Bytes.new()
+    table.push_str("[")
+    inputs.push_str("{")
+    looks.push_str("{")
+    let want = bool_of(a, "looks") ?? false
+    for r in area.r0..area.r1 + 1 {
+        table.push_str(if r == area.r0 { "[" } else { ",[" })
+        for c in area.c0..area.c1 + 1 {
+            let shown = b.shown_at(si, r, c)
+            if c > area.c0 { table.push_str(",") }
+            std.json.push_str(mut table, shown)
+            let input = b.input_at(si, r, c)
+            if input != shown { put_text(mut inputs, cell_name(r, c), input) }
+            if want {
+                let j = look_json(b, b.style_of(s.style(r, c)))
+                if j != "{}" { put_raw(mut looks, cell_name(r, c), j) }
+            }
+        }
+        table.push_str("]")
+    }
+    table.push_str("]")
+    inputs.push_str("}")
+    looks.push_str("}")
+    put_raw(mut out, "rows", table.into_str_lossy())
+    if inputs.len() > 2 { put_raw(mut out, "inputs", inputs.into_str_lossy()) }
+    if want { put_raw(mut out, "looks", looks.into_str_lossy()) }
+    if area.r1 < last { put_text(mut out, "next", Area { r0: area.r1 + 1, r1: last, ..area }.name()) }
+    if !s.merges.is_empty() {
+        let l: Vec<str> = []
+        for m in s.merges { if m.meets(area) { l.push("\"${m.name()}\"") } }
+        if !l.is_empty() { put_raw(mut out, "merged", "[${std.text.join(l, ",")}]") }
+    }
+    .None
+}
+
+priv fn find_cells(mut b: Book, si: u64, a: std.json.DocNode, mut out: std.bytes.Bytes) -> Option<str> needs { std.tasks.Tasks } {
+    let what = text_of(a, "text") ?? ""
+    if what.is_empty() { return .Some("Give the text to find.") }
+    let one_sheet = a.get("sheet") is .Some(_)
+    let by = text_of(a, "replace")
+    let cells = std.bytes.Bytes.new()
+    cells.push_str("{")
+    let n: u64 = 0
+    for i in 0..b.sheets.len() {
+        if one_sheet && i != si { continue }
+        if by is .Some(t) {
+            n += b.replace_text(i, what, t, .None)
+            continue
+        }
+        for p in b.find_text(i, what, 500) {
+            put_text(mut cells, "${quote_sheet(b.sheets[i].name)}!${cell_name(p.0, p.1)}", b.shown_at(i, p.0, p.1))
+            n += 1
+        }
+    }
+    cells.push_str("}")
+    put_raw(mut out, if by is .Some(_) { "replaced" } else { "found" }, "${n}")
+    if by is .None { put_raw(mut out, "cells", cells.into_str_lossy()) }
+    .None
+}
+
+priv fn edit(mut b: Book, si: u64, name: str, a: std.json.DocNode, mut out: std.bytes.Bytes) -> Option<str> needs { std.tasks.Tasks } {
+    b.active = si
+    match name {
+        "write_cells" => {
+            let start = text_of(a, "start") ?? return .Some("Give the first cell of the block as start.")
+            let first = match read_areas(start) { .Ok(l) => l[0], .Err(e) => return .Some(e) }
+            let rows = a.get("rows") ?? return .Some("Give the rows to write.")
+            if !rows.is_array() { return .Some("rows has to be a list of lists.") }
+            let items: Vec<Entry> = []
+            let r = first.r0
+            let it = rows.elems()
+            while it.next(rows) is .Some(row) {
+                if !row.is_array() { return .Some("rows has to be a list of lists.") }
+                let c = first.c0
+                let jt = row.elems()
+                while jt.next(row) is .Some(x) {
+                    let text: Option<str> = match x.kind() {
+                        .Str => x.as_str()
+                        .Number => .Some(exact(x.as_f64() ?? 0.0))
+                        .Bool => .Some(if x.as_bool() ?? false { "TRUE" } else { "FALSE" })
+                        .Null => .None
+                        _ => return .Some("A cell has to be a text, a number, a boolean or null.")
+                    }
+                    if text is .Some(t) { items.push(Entry { r, c, text: t }) }
+                    c += 1
+                }
+                r += 1
+            }
+            if items.is_empty() { return .Some("There is nothing to write.") }
+            if items.len() > EDIT_LIMIT { return .Some("Write ${EDIT_LIMIT} cells at most in one call.") }
+            if b.enter(si, items, "Agent Edit") is .Some(e) { return .Some(e) }
+            let area = Area.cell(items[0].r, items[0].c)
+            for i in items { area = area.join(Area.cell(i.r, i.c)) }
+            put_text(mut out, "written", area.name())
+            b.touched.push((si, area.r0, area.r1))
+            report(b, si, area, mut out)
+        }
+        "format_cells" => {
+            let areas = match read_areas(text_of(a, "range") ?? "") { .Ok(l) => l, .Err(e) => return .Some(e) }
+            let n: u64 = 0
+            for x in areas { if !(x.r0 == 0 && x.r1 == MAX_ROWS - 1) && !(x.c0 == 0 && x.c1 == MAX_COLS - 1) { n += x.count() } }
+            if n > EDIT_LIMIT { return .Some("Change ${EDIT_LIMIT} cells at most in one call, or whole rows and columns.") }
+            let color: Option<u32> = .None
+            if text_of(a, "color") is .Some(t) { color = if t == "auto" || t.is_empty() { .Some(0) } else { match read_color(t) { .Some(c) => .Some(c), .None => return .Some("${t} is not a color such as #1F6FEB.") } } }
+            let fill: Option<u32> = .None
+            if text_of(a, "fill") is .Some(t) { fill = if t == "none" || t.is_empty() { .Some(0) } else { match read_color(t) { .Some(c) => .Some(c), .None => return .Some("${t} is not a color such as #1F6FEB.") } } }
+            let format: Option<u32> = .None
+            if text_of(a, "number_format") is .Some(t) { format = .Some(b.format_id(t)) }
+            let lines: Option<u8> = .None
+            if a.get("borders") is .Some(l) {
+                let bits: u8 = 0
+                let sides: Vec<str> = []
+                if l.as_str() is .Some(t) { sides.push(t.clone()) } else {
+                    let it = l.elems()
+                    while it.next(l) is .Some(x) { sides.push((x.as_str() ?? "").clone()) }
+                }
+                for t in sides {
+                    bits |= match t {
+                        "left" => 1
+                        "right" => 2
+                        "top" => 4
+                        "bottom" => 8
+                        "all" => 15
+                        "none" => 0
+                        _ => return .Some("${t} is not a side: use left, right, top, bottom, or all.")
+                    }
+                }
+                lines = .Some(bits)
+            }
+            let align: Option<u8> = .None
+            if text_of(a, "align") is .Some(t) { align = .Some(match t { "left" => 1, "center" => 2, "right" => 3, _ => 0 }) }
+            let valign: Option<u8> = .None
+            if text_of(a, "vertical") is .Some(t) { valign = .Some(match t { "middle" => 1, "top" => 2, _ => 0 }) }
+            let size: Option<u32> = .None
+            if num_of(a, "size") is .Some(n) {
+                if n < 0.0 || n > 400.0 { return .Some("The size has to be 400 points at most.") }
+                size = .Some(if (n * 2.0).to_u32() == b.font_size { 0 } else { (n * 2.0).to_u32() })
+            }
+            let (bold, italic, under, strike, wrap) = (bool_of(a, "bold"), bool_of(a, "italic"), bool_of(a, "underline"), bool_of(a, "strike"), bool_of(a, "wrap"))
+            b.restyle(si, areas, "Agent Format") { st =>
+                if bold is .Some(v) { st.bold = v }
+                if italic is .Some(v) { st.italic = v }
+                if under is .Some(v) { st.underline = v }
+                if strike is .Some(v) { st.strike = v }
+                if wrap is .Some(v) { st.wrap = v }
+                if color is .Some(v) { st.color = v }
+                if fill is .Some(v) { st.fill = v }
+                if format is .Some(v) { st.format = v }
+                if lines is .Some(v) { st.lines = v }
+                if align is .Some(v) { st.align = v }
+                if valign is .Some(v) { st.valign = v }
+                if size is .Some(v) { st.size = v }
+            }
+            put_text(mut out, "formatted", text_of(a, "range") ?? "")
+            for x in areas { b.touched.push((si, x.r0, x.r1)) }
+        }
+        "insert_rows_or_columns" | "delete_rows_or_columns" => {
+            let at = text_of(a, "at") ?? ""
+            let .Some((row, i)) = read_line(at) else { return .Some("${at} is not a row such as 3 or a column such as C.") }
+            let n = num_of(a, "count") ?? 1.0
+            let limit = if row { MAX_ROWS } else { MAX_COLS }
+            if n < 1.0 || i.to_f64() + n > limit.to_f64() { return .Some("The sheet does not have this many.") }
+            let k = n.to_u32()
+            let ok = true
+            if name == "insert_rows_or_columns" { ok = if row { b.insert_rows(si, i, k) } else { b.insert_cols(si, i, k) } } else if row { b.delete_rows(si, i, k) } else { b.delete_cols(si, i, k) }
+            if !ok { return .Some("There is no room for more in this sheet.") }
+            put_text(mut out, "used", used_name(b.sheets[si]))
+            report(b, si, Area.cell(MAX_ROWS - 1, 0), mut out)
+        }
+        "sort_range" => {
+            let (rows, cols) = b.sheets[si].used()
+            if rows == 0 { return .Some("The sheet is empty.") }
+            let area = Area { r0: 0, c0: 0, r1: rows - 1, c1: cols - 1 }
+            if text_of(a, "range") is .Some(t) {
+                area = match read_areas(t) { .Ok(l) => l[0], .Err(e) => return .Some(e) }
+                area.r1 = std.num.max(std.num.min(area.r1, rows - 1), area.r0)
+                area.c1 = std.num.max(std.num.min(area.c1, cols - 1), area.c0)
+            } else {
+                if b.has_header(si, area) { area.r0 += 1 }
+                area = b.sheets[si].without_totals(area)
+            }
+            let keys: Vec<SortKey> = []
+            let by = a.get("by") ?? return .Some("Give the columns to sort by.")
+            let it = by.elems()
+            while it.next(by) is .Some(x) {
+                let c = text_of(x, "column") ?? ""
+                let .Some((row, i)) = read_line(c) else { return .Some("${c} is not a column such as C.") }
+                if row || i < area.c0 || i > area.c1 { return .Some("The column ${c} is not in ${area.name()}.") }
+                keys.push(SortKey { col: i, falling: bool_of(x, "descending") ?? false })
+            }
+            if keys.is_empty() { return .Some("Give the columns to sort by.") }
+            b.sort(si, area, keys, "Agent Sort")
+            put_text(mut out, "sorted", area.name())
+        }
+        "filter_rows" => {
+            let .Some(values) = a.get("values") else {
+                b.set_filter(si, .None)
+                put_text(mut out, "filter", "off")
+                return .None
+            }
+            let (rows, cols) = b.sheets[si].used()
+            if rows < 2 { return .Some("The sheet has no rows below a header.") }
+            let area = b.sheets[si].filter ?? b.sheets[si].without_totals(Area { r0: 0, c0: 0, r1: rows - 1, c1: cols - 1 })
+            if text_of(a, "range") is .Some(t) { area = match read_areas(t) { .Ok(l) => l[0], .Err(e) => return .Some(e) } }
+            let col = text_of(a, "column") ?? ""
+            let .Some((row, c)) = read_line(col) else { return .Some("${col} is not a column such as C.") }
+            if row || c < area.c0 || c > area.c1 { return .Some("The column ${col} is not in ${area.name()}.") }
+            let keep: Vec<str> = []
+            let it = values.elems()
+            while it.next(values) is .Some(x) { keep.push(std.text.lower(x.as_str() ?? plain(x.as_f64() ?? 0.0))) }
+            if b.sheets[si].filter != .Some(area) { b.set_filter(si, .Some(area)) }
+            let hits: Map<u32, bool> = Map.new()
+            for r in area.r0 + 1..std.num.min(area.r1, rows - 1) + 1 { if keep.contains(std.text.lower(b.shown_at(si, r, c))) { hits.put(r, true) } }
+            b.sheets[si].filter_changed = true
+            b.show_rows(si) { r => hits.contains(r) }
+            put_raw(mut out, "rows_shown", "${hits.len()}")
+        }
+        "update_layout" => {
+            let done = false
+            if num_of(a, "freeze_rows") is .Some(_) || num_of(a, "freeze_columns") is .Some(_) {
+                let r = num_of(a, "freeze_rows") ?? b.sheets[si].freeze_rows.to_f64()
+                let c = num_of(a, "freeze_columns") ?? b.sheets[si].freeze_cols.to_f64()
+                if r < 0.0 || r > 1000.0 || c < 0.0 || c > 100.0 { return .Some("Freeze 1000 rows and 100 columns at most.") }
+                b.freeze(si, r.to_u32(), c.to_u32())
+                done = true
+            }
+            if a.get("widths") is .Some(w) {
+                let it = w.fields()
+                while it.next(w) is .Some(f) {
+                    let .Some((row, c)) = read_line(f.key_str()) else { return .Some("${f.key_str()} is not a column such as C.") }
+                    let v = f.value.as_f64() ?? 80.0
+                    if row || v < 0.0 || v > 2000.0 { return .Some("A width has to be between 0 and 2000 points, for a column such as C.") }
+                    b.set_cols(si, c, c, "Column Width") { col, _ => if v == 0.0 { col.hidden = true } else { col.hidden = false; col.w = v.to_f32() } }
+                    done = true
+                }
+            }
+            if a.get("heights") is .Some(w) {
+                let it = w.fields()
+                while it.next(w) is .Some(f) {
+                    let .Some((row, r)) = read_line(f.key_str()) else { return .Some("${f.key_str()} is not a row such as 3.") }
+                    let v = f.value.as_f64() ?? 21.0
+                    if !row || v < 0.0 || v > 1000.0 { return .Some("A height has to be between 0 and 1000 points, for a row such as 3.") }
+                    b.set_rows(si, r, r, "Row Height") { h => if v == 0.0 { h.hidden = true } else { h.hidden = false; h.h = v.to_f32() } }
+                    done = true
+                }
+            }
+            if text_of(a, "merge") is .Some(t) {
+                let area = match read_areas(t) { .Ok(l) => l[0], .Err(e) => return .Some(e) }
+                if area.count() > EDIT_LIMIT { return .Some("This range is too large to merge.") }
+                b.merge(si, area)
+                done = true
+            }
+            if !done { return .Some("Give something to change.") }
+            put_raw(mut out, "done", "true")
+        }
+        "manage_sheets" => {
+            let what = text_of(a, "action") ?? ""
+            let new = (text_of(a, "name") ?? "").trim().clone()
+            let place = num_of(a, "position")
+            let shown: u64 = 0
+            for s in b.sheets { if !s.hidden { shown += 1 } }
+            match what {
+                "add" => {
+                    if new.is_empty() { new = b.free_name("Sheet") }
+                    if b.sheet_name_error(new, .None) is .Some(e) { return .Some(e) }
+                    let at = if place is .Some(p) { std.num.min(std.num.max(p.to_i64(), 1) - 1, b.sheets.len().to_i64()).to_u64() } else { b.sheets.len() }
+                    let _ = b.add_sheet(new, at)
+                }
+                "rename" => {
+                    if b.sheet_name_error(new, .Some(si)) is .Some(e) { return .Some(e) }
+                    b.rename_sheet(si, new)
+                }
+                "delete" => {
+                    if shown < 2 && !b.sheets[si].hidden { return .Some("A document needs one sheet that shows.") }
+                    b.delete_sheet(si)
+                }
+                "duplicate" => { let _ = b.copy_sheet(si) }
+                "move" => b.move_sheet(si, std.num.min(std.num.max((place ?? 1.0).to_i64(), 1) - 1, b.sheets.len().to_i64() - 1).to_u64())
+                "hide" => {
+                    if shown < 2 { return .Some("A document needs one sheet that shows.") }
+                    b.hide_sheet(si, true)
+                }
+                "show" => b.hide_sheet(si, false)
+                "select" => {}
+                _ => return .Some("${what} is not an action.")
+            }
+            b.show_a_sheet()
+            let names: Vec<str> = []
+            for s in b.sheets {
+                let o = std.bytes.Bytes.new()
+                std.json.push_str(mut o, s.name)
+                names.push(o.into_str_lossy())
+            }
+            put_raw(mut out, "sheets", "[${std.text.join(names, ",")}]")
+            report(b, b.active, Area.cell(MAX_ROWS - 1, 0), mut out)
+        }
+        _ => return .Some("There is no tool ${name}.")
+    }
+    .None
+}
+
+/// Goes to a sheet that shows if the one on screen is hidden.
+pub fn Book.show_a_sheet(mut b: Book) {
+    if b.active >= b.sheets.len() { b.active = b.sheets.len() - 1 }
+    if !b.sheets[b.active].hidden { return }
+    for i in b.active..b.sheets.len() {
+        if !b.sheets[i].hidden {
+            b.active = i
+            return
+        }
+    }
+    for i in 0..b.sheets.len() { if !b.sheets[i].hidden { b.active = i } }
+}

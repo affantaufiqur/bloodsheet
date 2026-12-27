@@ -1,0 +1,701 @@
+/// Starts the app, and holds the functions that macOS calls back.
+namespace bloodsheet
+
+priv layer Live = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio }
+
+priv extern service Callbacks {
+    @c_symbol("bloodsheet_pick") fn pick() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_paint") fn paint_all() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_jobs") fn jobs() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_watch") fn watch() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_drag_on") fn drag_on() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_framed") fn framed() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_key_window") fn key_window() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_closed") fn closed() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_typed") fn typed() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_caret") fn caret() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_field") fn field() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_recent") fn recent() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_called") fn called() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_asked") fn asked() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_ready") fn ready() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_name_down") fn name_down() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_tab") fn tab() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_blank") fn blank() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>
+    @c_symbol("bloodsheet_may_close") fn may_close() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>
+    @c_symbol("bloodsheet_valid") fn valid() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>
+    @c_symbol("bloodsheet_may_quit") fn may_quit() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> u64>
+    @c_symbol("bloodsheet_urls") fn urls() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_edit_key") fn edit_key() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> bool>
+    @c_symbol("bloodsheet_field_key") fn field_key() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj) -> bool>
+
+    @c_symbol("bloodsheet_yes") fn yes() -> std.ffi.CFn<fn(Obj, Obj) -> bool>
+    @c_symbol("bloodsheet_draw") fn draw() -> std.ffi.CFn<fn(Obj, Obj) -> ()>
+    @c_symbol("bloodsheet_down") fn down() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_dragged") fn dragged() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_up") fn up() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_other") fn other() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_moved") fn moved() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_scrolled") fn scrolled() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_pinched") fn pinched() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_key") fn key() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_again") fn again() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_undo") fn undo() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_redo") fn redo() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_cut") fn cut_() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_copy") fn copy() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_paste") fn paste() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_all") fn all() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>
+    @c_symbol("bloodsheet_drop_in") fn drop_in() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> u64>
+    @c_symbol("bloodsheet_drop") fn drop_() -> std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>
+}
+
+priv fn app_of(o: Obj) -> Ref needs { Mac, std.Unsafe } {
+    let r = Ref { raw: 0 }
+    let _ = Runtime.ivar_get(o, c"wm", mut r)
+    r
+}
+
+/// Also while a menu or a dialog is open. `NSFileHandle` does not take the common name for these.
+priv fn modes() -> Obj needs { Mac, std.Unsafe } { ns_list(["kCFRunLoopDefaultMode", "NSEventTrackingRunLoopMode", "NSModalPanelRunLoopMode"]) }
+
+/// Sends a message to an object after some time.
+priv fn soon(o: Obj, what: std.ffi.CStr, seconds: f64) needs { Mac, std.Unsafe } { Foundation.perform(o, Runtime.sel(what), .None, seconds, modes()) }
+
+/// The dialogs and menus that wait open once macOS is done with this event.
+priv fn after(a: App) needs { Mac, std.Unsafe } { if !a.jobs.is_empty() { soon(a.controller, c"jobs:", 0.0) } }
+
+/// Runs `f` with the window of an object.
+priv fn in_window(o: Obj, at: Ref, f: (mut App, u64) -> () from { f }) needs { Mac, std.Unsafe, std.sys.Clock, std.sys.Stdio } {
+    let _ = with_app(at) { mut a =>
+        let from = std.sys.Clock.now()
+        if a.of_view(o) is .Some(i) { f(mut a, i) }
+        after(a)
+        if a.times { std.sys.Stdio.eprintln("event ${(std.sys.Clock.now() - from) / 1000} us") }
+    }
+}
+
+// The app
+
+/// A menu item or a button.
+@c_fn("bloodsheet_pick")
+pub fn bloodsheet_pick(this: Obj, cmd: Obj, sender: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let from = sender ?? return
+        let tag = AppKit.tag(from)
+        let _ = with_app(app_of(this)) { mut a =>
+            match tag {
+                NEW => { let id = a.desk.new_doc(); a.new_window(id) }
+                OPEN => {
+                    // One of the recent files has its address with it.
+                    let path: Option<str> = .None
+                    if Foundation.knows(from, Runtime.sel(c"representedObject")) { if AppKit.thing(from) is .Some(u) { if Foundation.url_path(u) is .Some(p) { path = .Some(read_ns(p)) } } }
+                    if path is .Some(p) { a.jobs.push(.OpenPaths { paths: [p] }) } else { a.jobs.push(.Open) }
+                }
+                CLEAR_RECENT => AppKit.clear_recent(AppKit.recent(AppKit.recent_class()), .None)
+                COPY_SETUP => {
+                    let p = AppKit.pasteboard(AppKit.pasteboard_class())
+                    let me = (try std.sys.Process.self_path()).ok() ?? "/Applications/Bloodsheet.app/Contents/MacOS/Bloodsheet"
+                    let _ = AppKit.clear(p)
+                    let _ = AppKit.set_paste(p, ns("claude mcp add --scope user bloodsheet -- '${me}' mcp"), ns("public.utf8-plain-text"))
+                    a.jobs.push(.Say { title: "The command is on the clipboard.", text: "Paste it in Terminal. After that, Claude Code can read and change the documents that are open here. You see each change, and you can undo it." })
+                }
+                _ => {
+                    let i = a.current() ?? return
+                    // The button shows its new state by itself: the cell decides.
+                    a.wins[i].synced = ""
+                    a.act(i, tag)
+                    if a.of_view(a.wins[i].view) is .Some(k) { a.refresh(k) }
+                    // The menu of a filter stays open for the next choice.
+                    if tag >= VALUES || tag == FILTER_ALL || tag == FILTER_NONE { a.jobs.push(.Menu { doc: a.wins[i].doc, what: .Filter { col: a.filter_col }, at: a.filter_at }) }
+                }
+            }
+            after(a)
+        }
+    }
+}
+
+/// The color panel has another color.
+@c_fn("bloodsheet_paint")
+pub fn bloodsheet_paint(this: Obj, cmd: Obj, panel: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let p = panel ?? return
+        let _ = with_app(app_of(this)) { mut a =>
+            let i = a.of_doc(a.desk.front) ?? return
+            let c = AppKit.in_space(AppKit.panel_color(p), AppKit.srgb(AppKit.space_class())) ?? return
+            let v = 0xff000000u32 | byte_of(AppKit.red(c)) << 16 | byte_of(AppKit.green(c)) << 8 | byte_of(AppKit.blue(c))
+            let d = a.doc(i)
+            // While the person searches for the right color, only the last one is a step.
+            if a.panel_doc == a.wins[i].doc && a.panel_rev == a.desk.docs[d].book.rev { let _ = a.desk.docs[d].book.unstep(false) }
+            let areas = a.wins[i].look.areas.clone()
+            let si = a.desk.docs[d].book.active
+            if a.picks_fill { a.desk.docs[d].book.restyle(si, areas, "Fill Color") { x => x.fill = v } } else { a.desk.docs[d].book.restyle(si, areas, "Text Color") { x => x.color = v } }
+            a.panel_doc = a.wins[i].doc
+            a.panel_rev = a.desk.docs[d].book.rev
+            a.refresh(i)
+        }
+    }
+}
+
+@c_fn("bloodsheet_jobs")
+pub fn bloodsheet_jobs(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { run_jobs(app_of(this)) } }
+
+@c_fn("bloodsheet_watch")
+pub fn bloodsheet_watch(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let _ = with_app(app_of(this)) { mut a => a.watch() }
+        soon(this, c"watch:", 5.0)
+    }
+}
+
+/// Goes on to scroll while the mouse is held outside of the grid.
+@c_fn("bloodsheet_drag_on")
+pub fn bloodsheet_drag_on(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let _ = with_app(app_of(this)) { mut a =>
+            a.waits = false
+            for i in 0..a.wins.len() {
+                if a.wins[i].drag is .None { continue }
+                let p = a.wins[i].mouse
+                a.drag(i, p)
+                if a.beyond(i) {
+                    a.waits = true
+                    soon(this, c"dragOn:", 0.03)
+                }
+            }
+        }
+    }
+}
+
+@c_fn("bloodsheet_framed")
+pub fn bloodsheet_framed(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let v = Foundation.note_object(n) ?? return
+        in_window(v, app_of(this)) { mut a, i =>
+            a.lay_out(i)
+            a.refresh(i)
+        }
+    }
+}
+
+@c_fn("bloodsheet_key_window")
+pub fn bloodsheet_key_window(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let w = Foundation.note_object(n) ?? return
+        let _ = with_app(app_of(this)) { mut a =>
+            if a.of_view(w) is .Some(i) { a.desk.front = a.wins[i].doc }
+            a.watch()
+        }
+    }
+}
+
+@c_fn("bloodsheet_closed")
+pub fn bloodsheet_closed(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let w = Foundation.note_object(n) ?? return
+        let _ = with_app(app_of(this)) { mut a => a.forget(w) }
+    }
+}
+
+@c_fn("bloodsheet_typed")
+pub fn bloodsheet_typed(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let v = Foundation.note_object(n) ?? return
+        in_window(v, app_of(this)) { mut a, i => a.typed(i) }
+    }
+}
+
+@c_fn("bloodsheet_caret")
+pub fn bloodsheet_caret(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let v = Foundation.note_object(n) ?? return
+        in_window(v, app_of(this)) { mut a, i => a.caret_moved(i) }
+    }
+}
+
+/// One of the fields has another text.
+@c_fn("bloodsheet_field")
+pub fn bloodsheet_field(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let f = Foundation.note_object(n) ?? return
+        in_window(f, app_of(this)) { mut a, i =>
+            if f != a.wins[i].find { return }
+            a.wins[i].what = read_ns(AppKit.field_text(f))
+            a.refresh(i)
+            a.find_next(i, 1, true)
+        }
+    }
+}
+
+@c_fn("bloodsheet_recent")
+pub fn bloodsheet_recent(this: Obj, cmd: Obj, menu: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { if menu is .Some(m) { let _ = with_app(app_of(this)) { a => a.recent_items(m) } } }
+}
+
+@c_fn("bloodsheet_tab")
+pub fn bloodsheet_tab(this: Obj, cmd: Obj, arg: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let _ = with_app(app_of(this)) { mut a =>
+            let old = a.current()
+            let id = a.desk.new_doc()
+            let beside: Option<Obj> = if old is .Some(i) { .Some(a.wins[i].window) } else { .None }
+            a.new_window(id)
+            if beside is .Some(w) && a.of_doc(id) is .Some(i) {
+                AppKit.add_tab(w, a.wins[i].window, 1)
+                AppKit.show(a.wins[i].window, .None)
+            }
+        }
+    }
+}
+
+/// macOS wants a window: at the start without a file, or after a click in the Dock.
+@c_fn("bloodsheet_blank")
+pub fn bloodsheet_blank(this: Obj, cmd: Obj, app: Option<Obj>) -> bool {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let _ = with_app(app_of(this)) { mut a =>
+            if !a.wins.is_empty() { return }
+            let id = a.desk.new_doc()
+            a.open_window(id)
+        }
+    }
+    true
+}
+
+@c_fn("bloodsheet_may_close")
+pub fn bloodsheet_may_close(this: Obj, cmd: Obj, window: Option<Obj>) -> bool {
+    let free = true
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let w = window ?? return true
+        in_window(w, app_of(this)) { mut a, i =>
+            let d = a.doc(i)
+            if a.wins[i].edit is .Some(_) || a.desk.docs[d].book.changed() {
+                free = false
+                a.jobs.push(.Close { doc: a.wins[i].doc })
+            }
+        }
+    }
+    free
+}
+
+@c_fn("bloodsheet_may_quit")
+pub fn bloodsheet_may_quit(this: Obj, cmd: Obj, app: Option<Obj>) -> u64 {
+    let now = false
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let _ = with_app(app_of(this)) { mut a =>
+            now = a.quitting
+            if now { return }
+            a.jobs.push(.Quit)
+            after(a)
+        }
+    }
+    if now { 1 } else { 0 }
+}
+
+@c_fn("bloodsheet_valid")
+pub fn bloodsheet_valid(this: Obj, cmd: Obj, item: Option<Obj>) -> bool {
+    let ok = true
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let it = item ?? return true
+        let _ = with_app(app_of(this)) { a => ok = a.allows(it, AppKit.tag(it)) }
+    }
+    ok
+}
+
+@c_fn("bloodsheet_urls")
+pub fn bloodsheet_urls(this: Obj, cmd: Obj, app: Option<Obj>, urls: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let list = urls ?? return
+        let _ = with_app(app_of(this)) { mut a =>
+            a.jobs.push(.OpenPaths { paths: paths_of(list) })
+            after(a)
+        }
+    }
+}
+
+@c_fn("bloodsheet_edit_key")
+pub fn bloodsheet_edit_key(this: Obj, cmd: Obj, view: Obj, sel: Obj) -> bool {
+    let done = false
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let name = (try Runtime.sel_name(sel).to_str()).ok() ?? ""
+        in_window(view, app_of(this)) { mut a, i => done = a.edit_key(i, name) }
+    }
+    done
+}
+
+@c_fn("bloodsheet_field_key")
+pub fn bloodsheet_field_key(this: Obj, cmd: Obj, field: Obj, view: Obj, sel: Obj) -> bool {
+    let done = false
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let name = (try Runtime.sel_name(sel).to_str()).ok() ?? ""
+        in_window(field, app_of(this)) { mut a, i => done = a.field_key(i, field, name) }
+    }
+    done
+}
+
+// Agents: the MCP server connects to a socket, sends the name of a tool and its input, and reads
+// the answer.
+
+@c_fn("bloodsheet_called")
+pub fn bloodsheet_called(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        if Foundation.note_object(n) is .Some(listener) { Foundation.accept(listener, modes()) }
+        let info = Foundation.note_info(n) ?? return
+        let h = Foundation.get(info, ns("NSFileHandleNotificationFileHandleItem")) ?? return
+        // The state may be open now, so the list of calls is not needed to keep the handle.
+        let _ = Foundation.retain(h)
+        Foundation.read_all(h, modes())
+    }
+}
+
+@c_fn("bloodsheet_asked")
+pub fn bloodsheet_asked(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let n = note ?? return
+        let h = Foundation.note_object(n) ?? return
+        let info = Foundation.note_info(n) ?? return
+        let request = ""
+        if Foundation.get(info, ns("NSFileHandleNotificationDataItem")) is .Some(data) {
+            if Foundation.string_of_data(Foundation.alloc(Foundation.string_class()), data, 4) is .Some(s) { request = read_ns(Foundation.autorelease(s)) }
+        }
+        let reply = "-The request is not text."
+        if (try request.find("\n")).ok() is .Some(at) {
+            let open = with_app(app_of(this)) { mut a => reply = a.serve(cut(request, 0, at), cut(request, at + 1, request.len())) }
+            if !open { reply = "-Bloodsheet is busy. Try again." }
+        }
+        let _ = Foundation.file_write(h, Foundation.data(Foundation.data_class(), std.bytes.of_str(reply), reply.len()), .None)
+        Foundation.file_close(h)
+        let _ = Foundation.autorelease(h)
+    }
+}
+
+/// Runs a tool of an agent, and shows what it did.
+priv fn App.serve(mut a: App, name: str, args: str) -> str needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } {
+    let moves = name == "insert_rows_or_columns" || name == "delete_rows_or_columns" || name == "sort_range" || name == "manage_sheets" || name == "undo" || name == "filter_rows"
+    if moves { for w in a.wins { if w.edit is .Some(_) { return "-The person types in a cell now. Try again in some seconds." } } }
+    let before: Vec<(u64, u64)> = []
+    for x in a.desk.docs { before.push((x.id, x.book.rev)) }
+    let got = a.desk.run(name, args)
+    let changed = a.desk.docs.len() != before.len() || name == "save_document" || name == "open_document" || name == "update_layout" || name == "manage_sheets"
+    for x in a.desk.docs { for y in before { if x.id == y.0 && x.book.rev != y.1 { changed = true } } }
+    if changed {
+        a.sync()
+        if name == "format_cells" || name == "write_cells" { a.make_height(before) }
+        for x in a.desk.docs { for y in before { if x.id == y.0 && x.book.rev != y.1 { if a.of_doc(x.id) is .Some(i) { a.wins[i].note = "An agent changed this document. Undo takes it back." } } } }
+    }
+    match got { .Ok(t) => "+${t}", .Err(e) => "-${e}" }
+}
+
+/// Rows grow with large or wrapped texts that an agent put in them.
+priv fn App.make_height(mut a: App, before: Vec<(u64, u64)>) needs { Mac, std.Unsafe, std.tasks.Tasks } {
+    for y in before {
+        let i = a.of_doc(y.0) ?? continue
+        let d = a.doc(i)
+        if a.desk.docs[d].book.rev == y.1 { continue }
+        let touched = std.mem.replace(mut a.desk.docs[d].book.touched, [])
+        for x in touched {
+            let (si, from, to) = x
+            if to - from > 3_000 { continue }
+            let since = a.desk.docs[d].book.undo.len()
+            a.fit_rows(i, si, from, to, true)
+            let now = a.desk.docs[d].book.undo.len()
+            if now > since && since > 0 {
+                let label = a.desk.docs[d].book.undo[since - 1].label.clone()
+                a.desk.docs[d].book.fuse(since - 1, label)
+            }
+        }
+        a.refresh(i)
+    }
+}
+
+/// Starts to listen. Only this person can connect.
+priv fn App.listen(mut a: App) needs { Mac, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let path = socket_path()
+    let _ = (try std.sys.Fs.make_dir_all(cut(path, 0, part_folder(path).len() - 1))).ok()
+    // What is left of an app that ended. A live one still answers.
+    match try std.sys.Unix.connect(path) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        .Err(_) => {}
+    }
+    let _ = (try std.sys.Fs.remove(path)).ok()
+    match try std.sys.Unix.listen_with_mode(path, 16, 0o600) {
+        .Ok(fd) => {
+            let h = Foundation.file_init(Foundation.alloc(Foundation.file_class()), std.os.into_raw(move fd), true)
+            a.listener = .Some(h)
+            let c = Foundation.default_center(Foundation.center_class())
+            Foundation.observe(c, a.controller, Runtime.sel(c"called:"), ns("NSFileHandleConnectionAcceptedNotification"), .Some(h))
+            Foundation.observe(c, a.controller, Runtime.sel(c"asked:"), ns("NSFileHandleReadToEndOfFileCompletionNotification"), .None)
+            Foundation.accept(h, modes())
+        }
+        .Err(_) => {}
+    }
+}
+
+// The view
+
+/// `isFlipped`, `acceptsFirstResponder`, `acceptsFirstMouse:` and `isOpaque`.
+@c_fn("bloodsheet_yes")
+pub fn bloodsheet_yes(this: Obj, cmd: Obj) -> bool { true }
+
+@c_fn("bloodsheet_draw")
+pub fn bloodsheet_draw(this: Obj, cmd: Obj) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let open = with_app(app_of(this)) { mut a =>
+            let i = a.of_view(this) ?? return
+            let d = a.desk.index(a.wins[i].doc) ?? return
+            let context = AppKit.context(AppKit.context_class()) ?? return
+            let from = std.sys.Clock.now()
+            a.wins[i].measure(a.desk.docs[d].book)
+            a.wins[i].draw(a.desk.docs[d].book, mut a.ink, AppKit.cg(context), paint(is_dark(this)))
+            if a.times { std.sys.Stdio.eprintln("draw ${(std.sys.Clock.now() - from) / 1000} us") }
+        }
+        // macOS wanted to draw in the middle of a change.
+        if !open { soon(this, c"again:", 0.0) }
+    }
+}
+
+@c_fn("bloodsheet_again")
+pub fn bloodsheet_again(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe } { AppKit.redraw(this, true) } }
+
+priv fn mouse_at(view: Obj, event: Obj) -> Point needs { Mac } { AppKit.point_from(view, AppKit.event_point(event), .None) }
+
+@c_fn("bloodsheet_down")
+pub fn bloodsheet_down(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        in_window(this, app_of(this)) { mut a, i =>
+            if AppKit.mods(e) & CTL != 0 { a.press_other(i, mouse_at(this, e)) } else { a.press(i, mouse_at(this, e), AppKit.clicks(e), AppKit.mods(e)) }
+        }
+    }
+}
+
+@c_fn("bloodsheet_dragged")
+pub fn bloodsheet_dragged(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        in_window(this, app_of(this)) { mut a, i =>
+            a.drag(i, mouse_at(this, e))
+            if !a.waits && a.beyond(i) {
+                a.waits = true
+                soon(a.controller, c"dragOn:", 0.03)
+            }
+        }
+    }
+}
+
+@c_fn("bloodsheet_up")
+pub fn bloodsheet_up(this: Obj, cmd: Obj, event: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { in_window(this, app_of(this)) { mut a, i => a.release(i) } } }
+
+@c_fn("bloodsheet_other")
+pub fn bloodsheet_other(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        in_window(this, app_of(this)) { mut a, i => a.press_other(i, mouse_at(this, e)) }
+    }
+}
+
+@c_fn("bloodsheet_moved")
+pub fn bloodsheet_moved(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        in_window(this, app_of(this)) { mut a, i => a.hover(i, mouse_at(this, e)) }
+    }
+}
+
+@c_fn("bloodsheet_scrolled")
+pub fn bloodsheet_scrolled(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        let step: f64 = if AppKit.precise(e) { 1.0 } else { 21.0 }
+        in_window(this, app_of(this)) { mut a, i => a.scroll(i, AppKit.delta_x(e) * step, AppKit.delta_y(e) * step) }
+    }
+}
+
+@c_fn("bloodsheet_pinched")
+pub fn bloodsheet_pinched(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        in_window(this, app_of(this)) { mut a, i =>
+            a.pinch += AppKit.magnification(e)
+            if std.f64.abs(a.pinch) >= 0.05 {
+                a.set_zoom(i, a.wins[i].zoom + a.pinch)
+                a.pinch = 0.0
+            }
+        }
+    }
+}
+
+@c_fn("bloodsheet_key")
+pub fn bloodsheet_key(this: Obj, cmd: Obj, event: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let e = event ?? return
+        in_window(this, app_of(this)) { mut a, i => let _ = a.key(i, e) }
+    }
+}
+
+/// `undo:` also reaches the view when one of the fields is in use.
+priv fn undo(view: Obj, again: bool) needs { Mac, std.Unsafe, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    in_window(view, app_of(view)) { mut a, i =>
+        if AppKit.focused(a.wins[i].window) is .Some(f) {
+            if f != view && f != a.wins[i].editor {
+                if AppKit.undo_manager(f) is .Some(m) { if again { AppKit.redo(m) } else { AppKit.undo(m) } }
+                return
+            }
+        }
+        a.undo(i, again)
+    }
+}
+
+@c_fn("bloodsheet_undo")
+pub fn bloodsheet_undo(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { undo(this, false) } }
+@c_fn("bloodsheet_redo")
+pub fn bloodsheet_redo(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { undo(this, true) } }
+@c_fn("bloodsheet_cut")
+pub fn bloodsheet_cut(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { in_window(this, app_of(this)) { mut a, i => a.copy_cells(i, true) } } }
+@c_fn("bloodsheet_copy")
+pub fn bloodsheet_copy(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { in_window(this, app_of(this)) { mut a, i => a.copy_cells(i, false) } } }
+@c_fn("bloodsheet_paste")
+pub fn bloodsheet_paste(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { in_window(this, app_of(this)) { mut a, i => a.paste(i, .All) } } }
+
+@c_fn("bloodsheet_all")
+pub fn bloodsheet_all(this: Obj, cmd: Obj, arg: Option<Obj>) { provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } { in_window(this, app_of(this)) { mut a, i => a.select_all(i) } } }
+
+/// Files over the window: they can come in as copies.
+@c_fn("bloodsheet_drop_in")
+pub fn bloodsheet_drop_in(this: Obj, cmd: Obj, info: Option<Obj>) -> u64 { 1 }
+
+@c_fn("bloodsheet_drop")
+pub fn bloodsheet_drop(this: Obj, cmd: Obj, info: Option<Obj>) -> bool {
+    provide { Mac, std.Unsafe, Live, Pages, std.tasks.PoolTasks } {
+        let d = info ?? return false
+        let classes = fresh(Foundation.array_class())
+        Foundation.add(classes, Foundation.url_class())
+        let urls = AppKit.paste_things(AppKit.dragged(d), classes, .None) ?? return false
+        let paths = paths_of(urls)
+        in_window(this, app_of(this)) { mut a, i => a.jobs.push(.OpenPaths { paths: paths.clone() }) }
+    }
+    true
+}
+
+// The start
+
+priv fn tells(cls: Obj, name: std.ffi.CStr, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> ()>) needs { Mac, std.Unsafe } { let _ = Runtime.add_call(cls, Runtime.sel(name), imp, c"v@:@") }
+priv fn asks(cls: Obj, name: std.ffi.CStr, imp: std.ffi.CFn<fn(Obj, Obj, Option<Obj>) -> bool>) needs { Mac, std.Unsafe } { let _ = Runtime.add_ask(cls, Runtime.sel(name), imp, c"B@:@") }
+
+priv fn controller_class() -> Obj needs { Mac, std.Unsafe, Callbacks } {
+    let cls = Runtime.class_new(Foundation.object_class(), c"BloodsheetController", 0)
+    let _ = Runtime.class_ivar(cls, c"wm", 8, 3, c"^v")
+    tells(cls, c"pick:", Callbacks.pick())
+    tells(cls, c"paint:", Callbacks.paint_all())
+    tells(cls, c"jobs:", Callbacks.jobs())
+    tells(cls, c"watch:", Callbacks.watch())
+    tells(cls, c"dragOn:", Callbacks.drag_on())
+    tells(cls, c"framed:", Callbacks.framed())
+    tells(cls, c"called:", Callbacks.called())
+    tells(cls, c"asked:", Callbacks.asked())
+    tells(cls, c"windowDidBecomeKey:", Callbacks.key_window())
+    tells(cls, c"windowWillClose:", Callbacks.closed())
+    tells(cls, c"textDidChange:", Callbacks.typed())
+    tells(cls, c"textViewDidChangeSelection:", Callbacks.caret())
+    tells(cls, c"controlTextDidChange:", Callbacks.field())
+    tells(cls, c"menuNeedsUpdate:", Callbacks.recent())
+    tells(cls, c"newWindowForTab:", Callbacks.tab())
+    tells(cls, c"applicationDidFinishLaunching:", Callbacks.ready())
+    asks(cls, c"applicationOpenUntitledFile:", Callbacks.blank())
+    asks(cls, c"windowShouldClose:", Callbacks.may_close())
+    asks(cls, c"validateMenuItem:", Callbacks.valid())
+    let _ = Runtime.add_number(cls, Runtime.sel(c"applicationShouldTerminate:"), Callbacks.may_quit(), c"Q@:@")
+    let _ = Runtime.add_two(cls, Runtime.sel(c"application:openURLs:"), Callbacks.urls(), c"v@:@@")
+    let _ = Runtime.add_key(cls, Runtime.sel(c"textView:doCommandBySelector:"), Callbacks.edit_key(), c"B@:@:")
+    let _ = Runtime.add_key_in(cls, Runtime.sel(c"control:textView:doCommandBySelector:"), Callbacks.field_key(), c"B@:@@:")
+    let _ = Runtime.add_yes(cls, Runtime.sel(c"applicationSupportsSecureRestorableState:"), Callbacks.yes(), c"B@:@")
+    Runtime.class_register(cls)
+    cls
+}
+
+priv fn grid_class() -> Obj needs { Mac, std.Unsafe, Callbacks } {
+    let cls = Runtime.class_new(AppKit.view_class(), c"BloodsheetGrid", 0)
+    let _ = Runtime.class_ivar(cls, c"wm", 8, 3, c"^v")
+    for name in [c"isFlipped", c"acceptsFirstResponder", c"isOpaque"] { let _ = Runtime.add_yes(cls, Runtime.sel(name), Callbacks.yes(), c"B@:") }
+    let _ = Runtime.add_yes(cls, Runtime.sel(c"acceptsFirstMouse:"), Callbacks.yes(), c"B@:@")
+    let _ = Runtime.add_draw(cls, Runtime.sel(c"drawRect:"), Callbacks.draw(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+    tells(cls, c"again:", Callbacks.again())
+    tells(cls, c"mouseDown:", Callbacks.down())
+    tells(cls, c"mouseDragged:", Callbacks.dragged())
+    tells(cls, c"mouseUp:", Callbacks.up())
+    tells(cls, c"rightMouseDown:", Callbacks.other())
+    tells(cls, c"mouseMoved:", Callbacks.moved())
+    tells(cls, c"scrollWheel:", Callbacks.scrolled())
+    tells(cls, c"magnifyWithEvent:", Callbacks.pinched())
+    tells(cls, c"keyDown:", Callbacks.key())
+    tells(cls, c"undo:", Callbacks.undo())
+    tells(cls, c"redo:", Callbacks.redo())
+    tells(cls, c"cut:", Callbacks.cut_())
+    tells(cls, c"copy:", Callbacks.copy())
+    tells(cls, c"paste:", Callbacks.paste())
+    tells(cls, c"selectAll:", Callbacks.all())
+    let _ = Runtime.add_number(cls, Runtime.sel(c"draggingEntered:"), Callbacks.drop_in(), c"Q@:@")
+    asks(cls, c"performDragOperation:", Callbacks.drop_())
+    Runtime.class_register(cls)
+    cls
+}
+
+/// The field with the name of the cell. A click selects all of it, to type another one.
+priv fn name_class() -> Obj needs { Mac, std.Unsafe, Callbacks } {
+    let cls = Runtime.class_new(AppKit.field_class(), c"BloodsheetName", 0)
+    tells(cls, c"mouseDown:", Callbacks.name_down())
+    Runtime.class_register(cls)
+    cls
+}
+
+@c_fn("bloodsheet_name_down")
+pub fn bloodsheet_name_down(this: Obj, cmd: Obj, event: Option<Obj>) { provide { Mac, std.Unsafe } { AppKit.select_text(this, .None) } }
+
+@c_fn("bloodsheet_ready")
+pub fn bloodsheet_ready(this: Obj, cmd: Obj, note: Option<Obj>) {
+    provide { Mac, std.Unsafe, Live, std.sys.Unix.Live, std.sys.Net.Live } {
+        let _ = with_app(app_of(this)) { mut a =>
+            a.listen()
+            a.jobs.push(.Recover)
+            after(a)
+        }
+        soon(this, c"watch:", 5.0)
+        // macOS does not always ask for an empty document.
+        soon(this, c"applicationOpenUntitledFile:", 0.2)
+    }
+}
+
+/// Shows the app. It returns when the person quits.
+pub fn run_app() needs { Mac, std.Unsafe, Callbacks, std.sys.Env } {
+    let pool = Runtime.pool_push()
+    let app = AppKit.shared_app(AppKit.app_class())
+    let _ = AppKit.set_policy(app, 0)
+    let controller = Foundation.new(controller_class())
+    let at = Ref { raw: std.hot.box_new<App>(App { controller, grid_class: grid_class(), name_class: name_class(), self_: Ref { raw: 0 } }) }
+    let _ = Runtime.ivar_set(controller, c"wm", at)
+    let _ = with_app(at) { mut a =>
+        a.self_ = at
+        a.times = std.sys.Env.var("BLOODSHEET_TIMES") is .Some(_)
+        let here = Foundation.locale(Foundation.locale_class())
+        if AppKit.currency(here) is .Some(s) { a.currency = read_ns(s) }
+        if Foundation.date_order(Foundation.date_format_class(), ns("yMd"), 0, here) is .Some(s) {
+            let order = read_ns(s)
+            let day = (try order.find("d")).ok() ?? 0
+            let month = (try order.find("M")).ok() ?? 0
+            a.desk.day_first = day < month
+        }
+        a.build_menus(app)
+    }
+    AppKit.set_delegate(app, .Some(controller))
+    Runtime.pool_pop(pool)
+    AppKit.run(app)
+}

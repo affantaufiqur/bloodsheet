@@ -1,0 +1,549 @@
+/// Number formats, such as `#,##0.00` and `yyyy-mm-dd`.
+namespace bloodsheet
+
+priv enum Tok {
+    Lit(str)
+    /// A place for a digit: `0`, `#` or `?`.
+    Digit(u8)
+    Dec(u8)
+    ExpDigit
+    Point
+    Exp(u8)
+    General
+    At
+    /// `y`, `m`, `d`, `h` or `s`, or `M` for minutes.
+    Date { ch: u8, n: u64 }
+    /// Hours, minutes or seconds in all, as in `[h]`.
+    Elapsed { ch: u8, n: u64 }
+    Fraction(u64)
+    AmPm(u64)
+}
+
+@derive(Copy, Eq)
+priv enum Cond { None, Lt, Le, Gt, Ge, Eq, Ne }
+
+priv struct Section {
+    toks: Vec<Tok> = []
+    color: u32 = 0
+    cond: Cond = .None
+    limit: f64 = 0.0
+    date: bool = false
+    clock12: bool = false
+    fraction: bool = false
+    grouped: bool = false
+    percent: u64 = 0
+    thousands: u64 = 0
+    ints: u64 = 0
+    decs: u64 = 0
+    exps: u64 = 0
+    places: u64 = 0
+}
+
+/// A format that was read. It has no sections for `General`.
+pub struct NumFmt { pub code: str, priv sections: Vec<Section> }
+
+pub fn NumFmt.is_general(f: NumFmt) -> bool { f.sections.is_empty() }
+pub fn NumFmt.is_text(f: NumFmt) -> bool { f.code == "@" }
+pub fn NumFmt.is_date(f: NumFmt) -> bool { !f.sections.is_empty() && f.sections[0].date }
+pub fn NumFmt.is_percent(f: NumFmt) -> bool { !f.sections.is_empty() && f.sections[0].percent > 0 }
+pub fn NumFmt.decimals(f: NumFmt) -> u64 { if f.sections.is_empty() { 0 } else { f.sections[0].decs } }
+
+/// Whether a number shows at all: not for a format of only fixed text.
+pub fn NumFmt.shows_number(f: NumFmt) -> bool {
+    if f.sections.is_empty() || f.is_text() { return true }
+    for t in f.sections[0].toks { if !(t is .Lit(_)) { return true } }
+    false
+}
+
+/// Whether the format shows the time of day, and whether it shows the date.
+pub fn NumFmt.shows(f: NumFmt) -> (bool, bool) {
+    let time = false
+    let day = false
+    if f.sections.is_empty() { return (false, false) }
+    for t in f.sections[0].toks {
+        match t {
+            .Date { ch, .. } => if ch == 'h' || ch == 's' || ch == 'M' { time = true } else { day = true }
+            .Elapsed { .. } => time = true
+            _ => {}
+        }
+    }
+    (time, day)
+}
+
+/// The formats that files name by number alone.
+pub fn builtin_format(id: u32) -> str {
+    match id {
+        1 => "0", 2 => "0.00", 3 => "#,##0", 4 => "#,##0.00", 9 => "0%", 10 => "0.00%", 11 => "0.00E+00", 12 => "# ?/?", 13 => "# ??/??"
+        14 => "m/d/yyyy", 15 => "d-mmm-yy", 16 => "d-mmm", 17 => "mmm-yy", 18 => "h:mm AM/PM", 19 => "h:mm:ss AM/PM"
+        20 => "h:mm", 21 => "h:mm:ss", 22 => "m/d/yyyy h:mm"
+        37 => "#,##0_);(#,##0)", 38 => "#,##0_);[Red](#,##0)", 39 => "#,##0.00_);(#,##0.00)", 40 => "#,##0.00_);[Red](#,##0.00)"
+        41 => r#"_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_)"#, 42 => r#"_($* #,##0_);_($* (#,##0);_($* "-"_);_(@_)"#
+        43 => r#"_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)"#, 44 => r#"_($* #,##0.00_);_($* (#,##0.00);_($* "-"??_);_(@_)"#
+        45 => "mm:ss", 46 => "[h]:mm:ss", 47 => "mm:ss.0", 48 => "##0.0E+0", 49 => "@"
+        _ => "General"
+    }
+}
+
+pub const BUILTIN_IDS: [u32; 31] = [1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+
+pub fn NumFmt.parse(code: str) -> NumFmt {
+    if code == "" || std.text.eq_ignore_ascii_case(code, "General") { return NumFmt { code: "", sections: [] } }
+    let sections: Vec<Section> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '"' {
+            i += 1
+            while i < code.len() && code.byte(i) != '"' { i += 1 }
+        } else if c == '\\' || c == '_' || c == '*' {
+            i += 1
+        } else if c == '[' {
+            while i < code.len() && code.byte(i) != ']' { i += 1 }
+        } else if c == ';' {
+            sections.push(parse_section(code[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    sections.push(parse_section(code[std.num.min(start, code.len())..]))
+    NumFmt { code: code.clone(), sections }
+}
+
+/// An owned copy of a part of a text. It never splits a character.
+pub fn cut(s: str, from: u64, to: u64) -> str {
+    if s.is_char_boundary(from) && s.is_char_boundary(to) { return s[from..to].clone() }
+    s[s.floor_char_boundary(from)..s.floor_char_boundary(to)].clone()
+}
+
+priv fn add_lit(mut s: Section, text: str) {
+    let n = s.toks.len()
+    if n > 0 && s.toks[n - 1] is .Lit(old) {
+        let joined = "${old}${text}"
+        s.toks[n - 1] = .Lit(joined)
+        return
+    }
+    s.toks.push(.Lit(text.clone()))
+}
+
+priv fn fold_at(s: str, at: u64, want: str) -> bool {
+    if at + want.len() > s.len() { return false }
+    for i in 0..want.len() { if std.text.ascii_lower(s.byte(at + i)) != std.text.ascii_lower(want.byte(i)) { return false } }
+    true
+}
+
+priv fn char_len(s: str, at: u64) -> u64 {
+    let n: u64 = 1
+    while at + n < s.len() && !s.is_char_boundary(at + n) { n += 1 }
+    n
+}
+
+priv fn is_place(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let c = s.byte(at)
+    c == '0' || c == '#' || c == '?'
+}
+
+priv fn parse_section(code: str) -> Section {
+    let s = Section {}
+    let digits = false
+    let point = false
+    let exp = false
+    let slash = false
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        let low = std.text.ascii_lower(c)
+        if c == '"' {
+            let end = i + 1
+            while end < code.len() && code.byte(end) != '"' { end += 1 }
+            add_lit(mut s, cut(code, i + 1, end))
+            i = end
+        } else if c == '\\' {
+            i += 1
+            if i < code.len() {
+                let n = char_len(code, i)
+                add_lit(mut s, cut(code, i, i + n))
+                i += n - 1
+            }
+        } else if c == '_' || c == '*' {
+            add_lit(mut s, " ")
+            if i + 1 < code.len() { i += char_len(code, i + 1) }
+        } else if c == '[' {
+            let end = i + 1
+            while end < code.len() && code.byte(end) != ']' { end += 1 }
+            parse_bracket(mut s, code[i + 1..end])
+            i = end
+        } else if is_place(code, i) {
+            digits = true
+            if exp {
+                s.exps += 1
+                s.toks.push(.ExpDigit)
+            } else if point {
+                s.decs += 1
+                s.toks.push(.Dec(c))
+            } else {
+                s.ints += 1
+                s.toks.push(.Digit(c))
+            }
+            if slash { s.fraction = true }
+        } else if c == '.' && s.date {
+            let n: u64 = 0
+            while i + 1 < code.len() && code.byte(i + 1) == '0' {
+                n += 1
+                i += 1
+            }
+            if n == 0 { add_lit(mut s, ".") } else {
+                s.places = std.num.min(n, 9)
+                s.toks.push(.Fraction(s.places))
+            }
+        } else if c == '.' && !point {
+            point = true
+            s.toks.push(.Point)
+        } else if c == ',' && digits && !s.date {
+            if is_place(code, i + 1) { s.grouped = true } else { s.thousands += 1 }
+        } else if c == '%' {
+            s.percent += 1
+            add_lit(mut s, "%")
+        } else if low == 'e' && digits && i + 1 < code.len() && (code.byte(i + 1) == '+' || code.byte(i + 1) == '-') {
+            exp = true
+            s.toks.push(.Exp(code.byte(i + 1)))
+            i += 1
+        } else if c == '/' && digits {
+            slash = true
+            add_lit(mut s, "/")
+        } else if c == '@' {
+            s.toks.push(.At)
+        } else if fold_at(code, i, "General") {
+            s.toks.push(.General)
+            i += 6
+        } else if fold_at(code, i, "AM/PM") {
+            s.clock12 = true
+            s.date = true
+            s.toks.push(.AmPm(2))
+            i += 4
+        } else if fold_at(code, i, "A/P") {
+            s.clock12 = true
+            s.date = true
+            s.toks.push(.AmPm(1))
+            i += 2
+        } else if low == 'y' || low == 'm' || low == 'd' || low == 'h' || low == 's' {
+            let n: u64 = 1
+            while i + 1 < code.len() && std.text.ascii_lower(code.byte(i + 1)) == low {
+                n += 1
+                i += 1
+            }
+            s.date = true
+            s.toks.push(.Date { ch: low, n })
+        } else {
+            let n = char_len(code, i)
+            add_lit(mut s, cut(code, i, i + n))
+            i += n - 1
+        }
+        i += 1
+    }
+    find_minutes(mut s)
+    s
+}
+
+/// What is in brackets: a color, a condition, a currency, or the hours of a duration.
+priv fn parse_bracket(mut s: Section, text: str) {
+    if text.is_empty() { return }
+    let low = std.text.ascii_lower_str(text)
+    let first = low.byte(0)
+    let same = true
+    for i in 0..low.len() { if low.byte(i) != first { same = false } }
+    if same && (first == 'h' || first == 'm' || first == 's') {
+        s.date = true
+        s.toks.push(.Elapsed { ch: first, n: low.len() })
+    } else if first == '$' {
+        let end = text.find("-") ?? text.len()
+        if end > 1 { add_lit(mut s, cut(text, 1, end)) }
+    } else if first == '<' || first == '>' || first == '=' {
+        let two = low.len() > 1 && (low.byte(1) == '=' || low.byte(1) == '>')
+        let n: u64 = if two { 2 } else { 1 }
+        let op = low[0..n]
+        s.cond = if op == "<" { .Lt } else if op == "<=" { .Le } else if op == ">" { .Gt } else if op == ">=" { .Ge } else if op == "=" { .Eq } else { .Ne }
+        s.limit = std.num.parse_f64(low[n..].trim()) ?? 0.0
+    } else {
+        s.color = if low == "red" { 0xffc62828 } else if low == "blue" { 0xff1565c0 } else if low == "green" { 0xff2e7d32 } else if low == "yellow" { 0xffb8860b }
+            else if low == "magenta" { 0xffad1457 } else if low == "cyan" { 0xff008b8b } else if low == "white" { 0xffffffff } else if low == "black" { 0xff000000 } else { 0 }
+    }
+}
+
+/// Tells the `m` of minutes, beside hours or seconds, from the one of months.
+priv fn find_minutes(mut s: Section) {
+    let prev: Option<u64> = .None
+    for i in 0..s.toks.len() {
+        let ch: u8 = 0
+        let n: u64 = 0
+        let date = false
+        match s.toks[i] {
+            .Date { ch: c, n: k } => {
+                ch = c
+                n = k
+                date = true
+            }
+            .Elapsed { ch: c, n: k } => {
+                ch = c
+                n = k
+            }
+            _ => continue
+        }
+        if prev is .Some(p) {
+            let before: u8 = 0
+            let before_n: u64 = 0
+            let before_date = false
+            match s.toks[p] {
+                .Date { ch: c, n: k } => {
+                    before = c
+                    before_n = k
+                    before_date = true
+                }
+                .Elapsed { ch: c, .. } => before = c
+                _ => {}
+            }
+            if ch == 'm' && date && n <= 2 && before == 'h' { s.toks[i] = .Date { ch: 'M', n } }
+            if ch == 's' && before_date && before == 'm' && before_n <= 2 { s.toks[p] = .Date { ch: 'M', n: before_n } }
+        }
+        prev = .Some(i)
+    }
+}
+
+pub struct Shown { pub text: str, pub color: u32 = 0 }
+
+/// The section that shows `v`, and whether it needs a minus sign: a section for negative numbers
+/// shows them in its own way.
+priv fn pick_section(f: NumFmt, v: f64) -> (Option<u64>, bool) {
+    let n = std.num.min(f.sections.len(), 3)
+    let conds = false
+    for i in 0..n {
+        let s = f.sections[i]
+        let ok = match s.cond {
+            .None => continue
+            .Lt => v < s.limit
+            .Le => v <= s.limit
+            .Gt => v > s.limit
+            .Ge => v >= s.limit
+            .Eq => v == s.limit
+            .Ne => v != s.limit
+        }
+        conds = true
+        if ok { return (.Some(i), v < 0.0) }
+    }
+    if conds {
+        for i in 0..n { if f.sections[i].cond is .None { return (.Some(i), v < 0.0) } }
+        return (.None, false)
+    }
+    if v < 0.0 && n >= 2 { return (.Some(1), false) }
+    if v == 0.0 && n >= 3 { return (.Some(2), false) }
+    (.Some(0), v < 0.0)
+}
+
+pub fn NumFmt.number(f: NumFmt, v: f64) -> Shown {
+    if f.sections.is_empty() { return Shown { text: general(v) } }
+    let (at, minus) = pick_section(f, v)
+    let .Some(i) = at else { return Shown { text: "########" } }
+    let s = f.sections[i]
+    if s.fraction { return Shown { text: general(v), color: s.color } }
+    if s.date { return Shown { text: date_text(s, v) ?? "########", color: s.color } }
+    Shown { text: number_text(s, v, minus), color: s.color }
+}
+
+/// A text, as the format's fourth section shows it.
+pub fn NumFmt.words(f: NumFmt, text: str) -> str {
+    if f.sections.len() < 4 { return text.clone() }
+    let out = ""
+    for t in f.sections[3].toks {
+        match t {
+            .At => out.push(text)
+            .Lit(s) => out.push(s)
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn pow10(n: i64) -> f64 { std.f64.pow(10.0, n.to_f64()) }
+
+priv fn all_zero(s: str, from: u64) -> bool {
+    for i in from..s.len() { if s.byte(i) != '0' { return false } }
+    true
+}
+
+/// `x` with this many decimals, rounded as people expect: 1.005 to 1.01, though its nearest
+/// binary number is a little less.
+pub fn fixed(x: f64, decimals: u64) -> str {
+    let d = std.num.min(decimals, 18)
+    if d <= 12 && std.f64.abs(x) < 1e15 {
+        let short = ""
+        std.text.push_f64_shortest(mut short, x)
+        let dot = short.find(".") ?? short.len()
+        if !short.contains("e") && short.len() > dot + d + 1 && short.byte(dot + d + 1) == '5' && all_zero(short, dot + d + 2) {
+            let up = pow10(0 - d.to_i64() - 3)
+            return std.text.fmt_f64_fixed(if x < 0.0 { x - up } else { x + up }, d)
+        }
+    }
+    std.text.fmt_f64_fixed(x, d)
+}
+
+priv fn number_text(s: Section, value: f64, minus: bool) -> str {
+    let v = std.f64.abs(value)
+    for _ in 0..s.percent { v *= 100.0 }
+    for _ in 0..s.thousands { v /= 1000.0 }
+    let exp: i64 = 0
+    if s.exps > 0 && v != 0.0 {
+        let step = std.num.max(s.ints, 1).to_i64()
+        exp = std.f64.floor(std.f64.log10(v)).to_i64()
+        if s.ints > 1 { exp = floor_div(exp, step) * step }
+        v /= pow10(exp)
+        if (std.num.parse_f64(fixed(v, s.decs)) ?? v) >= pow10(step) {
+            v /= pow10(step)
+            exp += step
+        }
+    }
+    if !std.f64.is_finite(v) { return "#NUM!" }
+    let text = fixed(v, s.decs)
+    let dot = text.find(".") ?? text.len()
+    let whole = cut(text, 0, dot)
+    let dec = if dot < text.len() { cut(text, dot + 1, text.len()) } else { "" }
+    if whole == "0" { whole = "" }
+    let out = ""
+    if minus && !(whole == "" && all_zero(dec, 0)) { out.push("-") }
+    let place: u64 = 0
+    let dec_at: u64 = 0
+    let exp_done = false
+    for t in s.toks {
+        match t {
+            .Lit(x) => out.push(x)
+            .General => out.push(general(v))
+            .Digit(ch) => {
+                push_digits(mut out, s, whole, place, ch)
+                place += 1
+            }
+            .Point => {
+                if s.ints == 0 { out.push(whole) }
+                out.push(".")
+            }
+            .Dec(ch) => {
+                if dec_at >= dec.len() { out.push(" ") } else if ch == '0' || !all_zero(dec, dec_at) || zero_after(s, dec_at) { out.push(dec[dec_at..dec_at + 1]) } else if ch == '?' { out.push(" ") }
+                dec_at += 1
+            }
+            .Exp(sign) => {
+                out.push("E")
+                if exp < 0 { out.push("-") } else if sign == '+' { out.push("+") }
+            }
+            .ExpDigit => if !exp_done {
+                exp_done = true
+                out.push(pad(if exp < 0 { 0 - exp } else { exp }, s.exps))
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The digits that one place shows. The first place shows all that are left over.
+priv fn push_digits(mut out: str, s: Section, whole: str, place: u64, ch: u8) {
+    let right = s.ints - 1 - place
+    if whole.len() <= right {
+        if ch == '0' {
+            out.push("0")
+            if s.grouped && right > 0 && right % 3 == 0 { out.push(",") }
+        } else if ch == '?' { out.push(" ") }
+        return
+    }
+    let at = whole.len() - 1 - right
+    let from: u64 = if place == 0 { 0 } else { at }
+    for i in from..at + 1 {
+        out.push(whole[i..i + 1])
+        let left = whole.len() - 1 - i
+        if s.grouped && left > 0 && left % 3 == 0 { out.push(",") }
+    }
+}
+
+priv fn zero_after(s: Section, at: u64) -> bool {
+    let n: u64 = 0
+    for t in s.toks {
+        if t is .Dec(ch) {
+            if n > at && ch == '0' { return true }
+            n += 1
+        }
+    }
+    false
+}
+
+pub fn pad(n: i64, width: u64) -> str {
+    let s = "$n"
+    if s.len() >= width { return s }
+    "${"0".repeat(width - s.len())}${s}"
+}
+
+priv fn date_text(s: Section, v: f64) -> Option<str> {
+    let .Some(t) = moment(v, s.places) else { return .None }
+    let out = ""
+    for tok in s.toks {
+        match tok {
+            .Lit(x) => out.push(x)
+            .Fraction(n) => out.push(".${pad(t.nano, 9)[0..n]}")
+            .AmPm(n) => out.push(if t.hour >= 12 { "PM" } else { "AM" }[0..n])
+            .Elapsed { ch, n } => {
+                let secs = std.f64.floor(v * 86_400.0 + 0.5).to_i64()
+                out.push(pad(if ch == 'h' { secs / 3600 } else if ch == 'm' { secs / 60 } else { secs }, n))
+            }
+            .Date { ch, n } => match ch {
+                'y' => out.push(if n <= 2 { pad(t.date.y % 100, 2) } else { pad(t.date.y, 4) })
+                'm' => {
+                    let name = MONTHS[(t.date.m - 1).to_u64()]
+                    if n <= 2 { out.push(pad(t.date.m, n)) } else { out.push(name[0..if n == 3 { 3 } else if n == 5 { 1 } else { name.len() }]) }
+                }
+                'd' => {
+                    let name = DAYS[t.weekday.to_u64()]
+                    if n <= 2 { out.push(pad(t.date.d, n)) } else { out.push(name[0..if n == 3 { 3 } else { name.len() }]) }
+                }
+                'h' => out.push(pad(if s.clock12 { (t.hour + 11) % 12 + 1 } else { t.hour }, std.num.min(n, 2)))
+                'M' => out.push(pad(t.min, n))
+                _ => out.push(pad(t.sec, std.num.min(n, 2)))
+            }
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+priv fn trim_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '0' { n -= 1 }
+    if n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// A number as a cell without a format shows it, in up to 11 characters.
+pub fn general(v: f64) -> str {
+    let a = std.f64.abs(v)
+    if a == 0.0 { return "0" }
+    if !std.f64.is_finite(v) { return "#NUM!" }
+    if a >= 1e11 || a < 1e-9 {
+        let exp = std.f64.floor(std.f64.log10(a)).to_i64()
+        let m = trim_zeros(std.text.fmt_f64_fixed(v / pow10(exp), 5))
+        if m == "10" || m == "-10" {
+            exp += 1
+            m = if v < 0.0 { "-1" } else { "1" }
+        }
+        return "${m}E${if exp < 0 { "-" } else { "+" }}${pad(if exp < 0 { 0 - exp } else { exp }, 2)}"
+    }
+    // Whole numbers are the most common by far.
+    if a < 1e10 && std.f64.floor(v) == v { return "${v.to_i64()}" }
+    let whole = std.f64.floor(std.f64.log10(a)).to_i64() + 1
+    if whole < 1 { whole = 1 }
+    trim_zeros(std.text.fmt_f64_fixed(v, if whole < 10 { (10 - whole).to_u64() } else { 0 }))
+}
+
+/// All digits of a number, so that reading them gives the same number.
+pub fn exact(v: f64) -> str {
+    if std.f64.abs(v) < 1e15 && std.f64.floor(v) == v { return "${v.to_i64()}" }
+    let s = ""
+    std.text.push_f64_shortest_compact(mut s, v)
+    s
+}

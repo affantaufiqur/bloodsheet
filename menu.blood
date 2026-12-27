@@ -1,0 +1,346 @@
+/// The menus: those at the top of the screen, and those that open in a window.
+namespace bloodsheet
+
+pub const CMD: u64 = 0x100000
+pub const SFT: u64 = 0x20000
+pub const OPT: u64 = 0x80000
+pub const CTL: u64 = 0x40000
+
+/// Adds an item that sends a command. The key is a letter with Command, unless `mods` says more.
+pub fn App.item(a: App, menu: Obj, title: str, tag: i64, key: str, mods: u64) -> Obj needs { Mac, std.Unsafe } {
+    let it = Foundation.autorelease(AppKit.item_init(Foundation.alloc(AppKit.menu_item_class()), ns(title), .Some(Runtime.sel(c"pick:")), ns(key)))
+    if !key.is_empty() { AppKit.set_mods(it, mods) }
+    AppKit.set_target(it, .Some(a.controller))
+    AppKit.set_tag(it, tag)
+    AppKit.menu_add(menu, it)
+    it
+}
+
+/// Adds an item that macOS or the field in use handles.
+priv fn plain_item(menu: Obj, title: str, action: std.ffi.CStr, key: str, mods: u64) needs { Mac, std.Unsafe } {
+    let it = Foundation.autorelease(AppKit.item_init(Foundation.alloc(AppKit.menu_item_class()), ns(title), .Some(Runtime.sel(action)), ns(key)))
+    if !key.is_empty() { AppKit.set_mods(it, mods) }
+    AppKit.menu_add(menu, it)
+}
+
+pub fn rule(menu: Obj) needs { Mac } { AppKit.menu_add(menu, AppKit.separator(AppKit.menu_item_class())) }
+
+pub fn new_menu(title: str) -> Obj needs { Mac, std.Unsafe } { Foundation.autorelease(AppKit.menu_init(Foundation.alloc(AppKit.menu_class()), ns(title))) }
+
+pub fn sub_menu(parent: Obj, title: str) -> Obj needs { Mac, std.Unsafe } {
+    let m = new_menu(title)
+    let it = Foundation.autorelease(AppKit.item_init(Foundation.alloc(AppKit.menu_item_class()), ns(title), .None, ns("")))
+    AppKit.set_submenu(it, m)
+    AppKit.menu_add(parent, it)
+    m
+}
+
+/// Makes the menus at the top of the screen.
+pub fn App.build_menus(a: App, app: Obj) needs { Mac, std.Unsafe } {
+    let bar = new_menu("")
+    let m = sub_menu(bar, "Bloodsheet")
+    plain_item(m, "About Bloodsheet", c"orderFrontStandardAboutPanel:", "", 0)
+    rule(m)
+    AppKit.set_services_menu(app, sub_menu(m, "Services"))
+    rule(m)
+    plain_item(m, "Hide Bloodsheet", c"hide:", "h", CMD)
+    plain_item(m, "Hide Others", c"hideOtherApplications:", "h", CMD | OPT)
+    plain_item(m, "Show All", c"unhideAllApplications:", "", 0)
+    rule(m)
+    plain_item(m, "Quit Bloodsheet", c"terminate:", "q", CMD)
+
+    m = sub_menu(bar, "File")
+    let _ = a.item(m, "New", NEW, "n", CMD)
+    let _ = a.item(m, "Open…", OPEN, "o", CMD)
+    let recent = sub_menu(m, "Open Recent")
+    AppKit.set_delegate(recent, .Some(a.controller))
+    rule(m)
+    plain_item(m, "Close", c"performClose:", "w", CMD)
+    let _ = a.item(m, "Save", SAVE, "s", CMD)
+    let _ = a.item(m, "Save As…", SAVE_AS, "s", CMD | SFT)
+    rule(m)
+    let _ = a.item(m, "Show in Finder", REVEAL, "", 0)
+
+    m = sub_menu(bar, "Edit")
+    plain_item(m, "Undo", c"undo:", "z", CMD)
+    plain_item(m, "Redo", c"redo:", "z", CMD | SFT)
+    rule(m)
+    plain_item(m, "Cut", c"cut:", "x", CMD)
+    plain_item(m, "Copy", c"copy:", "c", CMD)
+    plain_item(m, "Paste", c"paste:", "v", CMD)
+    let _ = a.item(m, "Paste Values", PASTE_VALUES, "v", CMD | SFT)
+    let _ = a.item(m, "Paste Formatting", PASTE_LOOKS, "v", CMD | OPT)
+    let _ = a.item(m, "Clear Contents", CLEAR, "", 0)
+    plain_item(m, "Select All", c"selectAll:", "a", CMD)
+    rule(m)
+    let _ = a.item(m, "Edit Cell", EDIT, "u", CTL)
+    let _ = a.item(m, "Change Reference Type", FIX_REF, "t", CMD)
+    let _ = a.item(m, "Fill Down", FILL_DOWN, "d", CMD)
+    let _ = a.item(m, "Fill Right", FILL_RIGHT, "r", CMD)
+    rule(m)
+    let _ = a.item(m, "Delete Rows", CUT_ROWS, "\u{8}", CMD | OPT)
+    let _ = a.item(m, "Delete Columns", CUT_COLS, "\u{8}", CMD | OPT | SFT)
+    rule(m)
+    let _ = a.item(m, "Find and Replace…", FIND, "f", CMD)
+    let _ = a.item(m, "Find Next", FIND_NEXT, "g", CMD)
+    let _ = a.item(m, "Find Previous", FIND_PREV, "g", CMD | SFT)
+    let _ = a.item(m, "Go to Cell…", GO_TO, "g", CTL)
+
+    m = sub_menu(bar, "View")
+    let _ = a.item(m, "Actual Size", ZOOM_RESET, "0", CMD)
+    let _ = a.item(m, "Zoom In", ZOOM_IN, "=", CMD)
+    let _ = a.item(m, "Zoom Out", ZOOM_OUT, "-", CMD)
+    rule(m)
+    let _ = a.item(m, "Freeze First Row", FREEZE_ROW, "", 0)
+    let _ = a.item(m, "Freeze First Column", FREEZE_COL, "", 0)
+    let _ = a.item(m, "Freeze Above and Left of Cell", FREEZE_HERE, "", 0)
+    let _ = a.item(m, "Unfreeze", UNFREEZE, "", 0)
+    rule(m)
+    let _ = a.item(m, "Next Sheet", TAB_NEXT, "\u{f703}", CMD | OPT)
+    let _ = a.item(m, "Previous Sheet", TAB_PREV, "\u{f702}", CMD | OPT)
+    rule(m)
+    plain_item(m, "Enter Full Screen", c"toggleFullScreen:", "f", CMD | CTL)
+
+    m = sub_menu(bar, "Insert")
+    let _ = a.item(m, "Rows Above", ADD_ROWS, "\u{f700}", CMD | OPT)
+    let _ = a.item(m, "Rows Below", ADD_ROWS_BELOW, "\u{f701}", CMD | OPT)
+    let _ = a.item(m, "Columns Before", ADD_COLS, "", 0)
+    let _ = a.item(m, "Columns After", ADD_COLS_AFTER, "", 0)
+    rule(m)
+    let _ = a.item(m, "Sheet", TAB_ADD, "n", CMD | SFT)
+    rule(m)
+    let _ = a.item(m, "Sum", SUM, "t", CMD | SFT)
+    let _ = a.item(m, "Today’s Date", PUT_DATE, ";", CTL)
+    let _ = a.item(m, "Time Now", PUT_TIME, ";", CTL | SFT)
+
+    m = sub_menu(bar, "Format")
+    let _ = a.item(m, "Bold", BOLD, "b", CMD)
+    let _ = a.item(m, "Italic", ITALIC, "i", CMD)
+    let _ = a.item(m, "Underline", UNDERLINE, "u", CMD)
+    let _ = a.item(m, "Strikethrough", STRIKE, "x", CMD | SFT)
+    let _ = a.item(m, "Bigger", BIGGER, ".", CMD | SFT)
+    let _ = a.item(m, "Smaller", SMALLER, ",", CMD | SFT)
+    a.color_items(sub_menu(m, "Text Color"), false)
+    a.color_items(sub_menu(m, "Fill Color"), true)
+    a.border_items(sub_menu(m, "Borders"))
+    rule(m)
+    a.format_items(sub_menu(m, "Number"))
+    let n = sub_menu(m, "Alignment")
+    let _ = a.item(n, "Left", LEFT, "l", CMD | SFT)
+    let _ = a.item(n, "Center", CENTER, "e", CMD | SFT)
+    let _ = a.item(n, "Right", RIGHT, "r", CMD | SFT)
+    rule(n)
+    let _ = a.item(n, "Top", TOP, "", 0)
+    let _ = a.item(n, "Middle", MIDDLE, "", 0)
+    let _ = a.item(n, "Bottom", BOTTOM, "", 0)
+    let _ = a.item(m, "Wrap Text", WRAP, "", 0)
+    let _ = a.item(m, "Merge Cells", MERGE, "", 0)
+    rule(m)
+    a.size_items(sub_menu(m, "Columns"), false)
+    a.size_items(sub_menu(m, "Rows"), true)
+    rule(m)
+    let _ = a.item(m, "Clear Formatting", CLEAR_LOOK, "\\", CMD)
+
+    m = sub_menu(bar, "Data")
+    let _ = a.item(m, "Sort A to Z", SORT_UP, "", 0)
+    let _ = a.item(m, "Sort Z to A", SORT_DOWN, "", 0)
+    rule(m)
+    let _ = a.item(m, "Filter", FILTER, "f", CMD | SFT)
+
+    m = sub_menu(bar, "Window")
+    plain_item(m, "Minimize", c"performMiniaturize:", "m", CMD)
+    plain_item(m, "Zoom", c"performZoom:", "", 0)
+    AppKit.set_windows_menu(app, m)
+
+    m = sub_menu(bar, "Help")
+    let _ = a.item(m, "Copy Setup Command for Claude Code", COPY_SETUP, "", 0)
+    AppKit.set_help_menu(app, m)
+    AppKit.set_main_menu(app, bar)
+}
+
+priv fn App.color_items(a: App, m: Obj, fill: bool) needs { Mac, std.Unsafe } {
+    for i in 0..(if fill { 19u64 } else { 10 }) {
+        let (name, color) = if fill { FILL_COLORS[i] } else { TEXT_COLORS[i] }
+        let it = a.item(m, name, (if fill { FILLS } else { COLORS }) + i.to_i64(), "", 0)
+        if AppKit.symbol(AppKit.image_class(), ns(if color == 0 { "circle" } else { "circle.fill" }), ns(name)) is .Some(image) {
+            if color == 0 { AppKit.set_image(it, .Some(image)) } else {
+                let list = fresh(Foundation.array_class())
+                Foundation.add(list, rgb_color(color))
+                AppKit.set_image(it, AppKit.configured(image, AppKit.palette(AppKit.symbol_class(), list)))
+            }
+        }
+        if fill && i == 9 { rule(m) }
+    }
+    rule(m)
+    let _ = a.item(m, "Other…", if fill { FILL_PANEL } else { COLOR_PANEL }, "", 0)
+}
+
+priv fn App.border_items(a: App, m: Obj) needs { Mac, std.Unsafe } {
+    let _ = a.item(m, "All", B_ALL, "", 0)
+    let _ = a.item(m, "Outside", B_AROUND, "", 0)
+    let _ = a.item(m, "Top", B_TOP, "", 0)
+    let _ = a.item(m, "Bottom", B_BOTTOM, "", 0)
+    rule(m)
+    let _ = a.item(m, "None", B_NONE, "", 0)
+}
+
+priv fn App.format_items(a: App, m: Obj) needs { Mac, std.Unsafe } {
+    // Each with an example, since names of formats say little.
+    let day = if a.desk.day_first { "31/1/2026" } else { "1/31/2026" }
+    let _ = a.item(m, "Automatic", F_AUTO, "", 0)
+    let _ = a.item(m, "Text", F_TEXT, "", 0)
+    rule(m)
+    let _ = a.item(m, "Number  1,234.50", F_NUMBER, "", 0)
+    let _ = a.item(m, "Whole Number  1,235", F_WHOLE, "", 0)
+    let _ = a.item(m, "Currency  ${a.currency}1,234.50", F_MONEY, "", 0)
+    let _ = a.item(m, "Percent  12%", F_PERCENT, "", 0)
+    let _ = a.item(m, "Scientific  1.23E+03", F_SCIENCE, "", 0)
+    rule(m)
+    let _ = a.item(m, "Date  ${day}", F_DATE, "", 0)
+    let _ = a.item(m, "Long Date  31 Jan 2026", F_LONG_DATE, "", 0)
+    let _ = a.item(m, "Time  14:30", F_TIME, "", 0)
+    let _ = a.item(m, "Date and Time  2026-01-31 14:30", F_BOTH, "", 0)
+    rule(m)
+    let _ = a.item(m, "More Decimals", MORE_DIGITS, "", 0)
+    let _ = a.item(m, "Fewer Decimals", LESS_DIGITS, "", 0)
+    let _ = a.item(m, "Other…", F_OTHER, "", 0)
+}
+
+priv fn App.size_items(a: App, m: Obj, rows: bool) needs { Mac, std.Unsafe } {
+    let _ = a.item(m, if rows { "Fit to Text" } else { "Fit to Contents" }, if rows { FIT_ROWS } else { FIT_COLS }, "", 0)
+    let _ = a.item(m, if rows { "Row Height…" } else { "Column Width…" }, if rows { ROW_HEIGHT } else { COL_WIDTH }, "", 0)
+    rule(m)
+    let _ = a.item(m, if rows { "Hide Rows" } else { "Hide Columns" }, if rows { HIDE_ROWS } else { HIDE_COLS }, "", 0)
+    let _ = a.item(m, if rows { "Show Hidden Rows" } else { "Show Hidden Columns" }, if rows { SHOW_ROWS } else { SHOW_COLS }, "", 0)
+}
+
+/// A menu that opens in a window.
+pub fn App.menu_for(a: App, i: u64, what: MenuKind) -> Obj needs { Mac, std.Unsafe } {
+    let m = new_menu("")
+    let b = a.desk.docs[a.doc(i)].book
+    let s = b.sheets[b.active]
+    let l = a.wins[i].look
+    let n = l.now()
+    let rows = if n.rows() == 1 { "Row" } else { "${n.rows()} Rows" }
+    let cols = if n.cols() == 1 { "Column" } else { "${n.cols()} Columns" }
+    match what {
+        .Formats => a.format_items(m)
+        .TextColor => a.color_items(m, false)
+        .Fill => a.color_items(m, true)
+        .Borders => a.border_items(m)
+        .Cells => {
+            plain_item(m, "Cut", c"cut:", "", 0)
+            plain_item(m, "Copy", c"copy:", "", 0)
+            plain_item(m, "Paste", c"paste:", "", 0)
+            let _ = a.item(m, "Paste Values", PASTE_VALUES, "", 0)
+            rule(m)
+            let _ = a.item(m, "Insert ${rows} Above", ADD_ROWS, "", 0)
+            let _ = a.item(m, "Insert ${rows} Below", ADD_ROWS_BELOW, "", 0)
+            let _ = a.item(m, "Insert ${cols} Before", ADD_COLS, "", 0)
+            let _ = a.item(m, "Insert ${cols} After", ADD_COLS_AFTER, "", 0)
+            let _ = a.item(m, "Delete ${rows}", CUT_ROWS, "", 0)
+            let _ = a.item(m, "Delete ${cols}", CUT_COLS, "", 0)
+            rule(m)
+            let _ = a.item(m, "Clear Contents", CLEAR, "", 0)
+            let _ = a.item(m, "Clear Formatting", CLEAR_LOOK, "", 0)
+            if n.count() > 1 || !s.merged(l.r, l.c).is_cell() { let _ = a.item(m, if s.merged(l.r, l.c).is_cell() { "Merge Cells" } else { "Unmerge Cells" }, MERGE, "", 0) }
+            rule(m)
+            let _ = a.item(m, "Sort A to Z", SORT_UP, "", 0)
+            let _ = a.item(m, "Sort Z to A", SORT_DOWN, "", 0)
+            let _ = a.item(m, if s.filter is .Some(_) { "Remove Filter" } else { "Filter" }, FILTER, "", 0)
+        }
+        .Rows | .Cols => {
+            let r = what is .Rows
+            plain_item(m, "Cut", c"cut:", "", 0)
+            plain_item(m, "Copy", c"copy:", "", 0)
+            plain_item(m, "Paste", c"paste:", "", 0)
+            rule(m)
+            let _ = a.item(m, if r { "Insert ${rows} Above" } else { "Insert ${cols} Before" }, if r { ADD_ROWS } else { ADD_COLS }, "", 0)
+            let _ = a.item(m, if r { "Insert ${rows} Below" } else { "Insert ${cols} After" }, if r { ADD_ROWS_BELOW } else { ADD_COLS_AFTER }, "", 0)
+            let _ = a.item(m, if r { "Delete ${rows}" } else { "Delete ${cols}" }, if r { CUT_ROWS } else { CUT_COLS }, "", 0)
+            let _ = a.item(m, "Clear Contents", CLEAR, "", 0)
+            rule(m)
+            if !r {
+                let _ = a.item(m, "Sort A to Z", SORT_UP, "", 0)
+                let _ = a.item(m, "Sort Z to A", SORT_DOWN, "", 0)
+                rule(m)
+            }
+            a.size_items(m, r)
+        }
+        .Tab => {
+            let _ = a.item(m, "Rename…", TAB_NAME, "", 0)
+            let _ = a.item(m, "Duplicate", TAB_COPY, "", 0)
+            let _ = a.item(m, "Move Left", TAB_LEFT, "", 0)
+            let _ = a.item(m, "Move Right", TAB_RIGHT, "", 0)
+            let _ = a.item(m, "Hide", TAB_HIDE, "", 0)
+            rule(m)
+            for k in 0..b.sheets.len() { if b.sheets[k].hidden { let _ = a.item(m, "Show “${b.sheets[k].name}”", HIDDEN + k.to_i64(), "", 0) } }
+            let _ = a.item(m, "Delete", TAB_CUT, "", 0)
+        }
+        .Filter { col } => {
+            let _ = a.item(m, "Sort A to Z", FILTER_SORT_UP, "", 0)
+            let _ = a.item(m, "Sort Z to A", FILTER_SORT_DOWN, "", 0)
+            rule(m)
+            let _ = a.item(m, "Show All", FILTER_ALL, "", 0)
+            let _ = a.item(m, "Show None", FILTER_NONE, "", 0)
+            rule(m)
+            let gone: Map<str, bool> = Map.new()
+            for v in a.hidden_values(i, col) { gone.put(v.clone(), true) }
+            let list = a.values_of(i, col)
+            for k in 0..list.len() {
+                let name = if list[k].is_empty() { "(Empty)" } else if list[k].len() > 60 { "${std.text.from_utf8_lossy(std.bytes.of_str(list[k])[0..60])}…" } else { list[k].replace("\n", " ") }
+                let it = a.item(m, name, VALUES + k.to_i64(), "", 0)
+                AppKit.set_state(it, if gone.contains(list[k]) { 0 } else { 1 })
+            }
+        }
+    }
+    m
+}
+
+/// The files that were open lately.
+pub fn App.recent_items(a: App, m: Obj) needs { Mac, std.Unsafe } {
+    AppKit.menu_clear(m)
+    let urls = AppKit.recent_urls(AppKit.recent(AppKit.recent_class()))
+    let n = Foundation.count(urls)
+    for k in 0..n {
+        let url = Foundation.at(urls, k)
+        if Foundation.url_path(url) is .Some(p) {
+            let it = a.item(m, file_name(read_ns(p)), OPEN, "", 0)
+            AppKit.set_thing(it, url)
+            AppKit.set_tip(it, p)
+        }
+    }
+    if n > 0 { rule(m) }
+    let _ = a.item(m, "Clear Menu", CLEAR_RECENT, "", 0)
+}
+
+/// Whether a command makes sense now. It also sets the check mark.
+pub fn App.allows(a: App, it: Obj, tag: i64) -> bool needs { Mac, std.Unsafe } {
+    if tag == NEW || tag == OPEN || tag == COPY_SETUP || tag == CLEAR_RECENT { return true }
+    let i = a.current() ?? return false
+    let d = a.doc(i)
+    let b = a.desk.docs[d].book
+    let s = b.sheets[b.active]
+    let l = a.wins[i].look
+    if tag >= HIDDEN { return true }
+    let st = b.style_of(s.style(l.r, l.c))
+    let on: Option<bool> = match tag {
+        BOLD => .Some(st.bold)
+        ITALIC => .Some(st.italic)
+        UNDERLINE => .Some(st.underline)
+        STRIKE => .Some(st.strike)
+        WRAP => .Some(st.wrap)
+        LEFT => .Some(st.align == 1)
+        CENTER => .Some(st.align == 2)
+        RIGHT => .Some(st.align == 3)
+        FILTER => .Some(s.filter is .Some(_))
+        _ => .None
+    }
+    if on is .Some(x) { AppKit.set_state(it, if x { 1 } else { 0 }) }
+    match tag {
+        REVEAL => !a.desk.docs[d].path.is_empty()
+        UNFREEZE => s.freeze_rows > 0 || s.freeze_cols > 0
+        FIX_REF => a.wins[i].edit is .Some(_)
+        _ => true
+    }
+}

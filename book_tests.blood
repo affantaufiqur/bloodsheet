@@ -1,0 +1,305 @@
+namespace bloodsheet
+
+/// A book with these inputs, written as `A1 text`.
+fn made(items: Vec<str>) -> Book needs { std.tasks.Tasks } {
+    let b = Book.new()
+    b.now = 45_000.5
+    for t in items { put(mut b, 0, t) }
+    b
+}
+
+fn put(mut b: Book, si: u64, t: str) needs { std.tasks.Tasks } {
+    let i = (try t.find(" ")).ok() ?? t.len()
+    let a = parse_area(cut(t, 0, i)) ?? Area.cell(0, 0)
+    let why = b.enter(si, [Entry { r: a.r0, c: a.c0, text: cut(t, std.num.min(i + 1, t.len()), t.len()) }], "Type")
+    assert why.is_none()
+}
+
+fn see(b: Book, at: str) -> str {
+    let a = parse_area(at) ?? Area.cell(0, 0)
+    b.shown_at(b.active, a.r0, a.c0)
+}
+
+fn src(b: Book, at: str) -> str {
+    let a = parse_area(at) ?? Area.cell(0, 0)
+    b.input_at(b.active, a.r0, a.c0)
+}
+
+fn area(s: str) -> Area { parse_area(s) ?? Area.cell(0, 0) }
+
+/// What a formula gives in a sheet with some data.
+fn calc(f: str) -> str needs { std.tasks.Tasks } {
+    let b = made(["A1 name", "B1 n", "C1 day", "A2 pear", "B2 3", "C2 2024-01-31", "A3 Apple", "B3 1.5", "C3 2024-02-29", "A4 fig", "B4 -2", "C4 2023-12-25", "A5 pear", "B5 10", "C5 2024-03-01", "Z99 =${f}"])
+    let v = b.sheets[0].value(98, 25)
+    v.text()
+}
+
+/// What went wrong with these formulas and their results.
+fn gives(list: Vec<(str, str)>) -> str needs { std.tasks.Tasks } {
+    let out = ""
+    for x in list {
+        let got = calc(x.0)
+        if got != x.1 { out.push("[=${x.0} gave ${got}, not ${x.1}] ") }
+    }
+    out
+}
+
+test "calculates" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks } {
+            assert gives([
+                ("1+2*3^2", "19"), ("-2^2", "4"), ("50%*4", "2"), ("0.1+0.2-0.3", "0"), ("1/0", "#DIV/0!"), ("\"a\"&1.50", "a1.5"), ("\"3\"+4", "7")
+                ("SUM(B1:B9)", "12.5"), ("AVERAGE(B2:B5)", "3.125"), ("MAX(B:B)", "10"), ("COUNT(A1:C9)", "8"), ("COUNTA(A1:A9)", "5"), ("COUNTBLANK(A1:A9)", "4")
+                ("ROUND(2.345,2)", "2.35"), ("ROUND(-1.005,2)", "-1.01"), ("ROUNDUP(1.21,1)", "1.3"), ("ROUNDDOWN(-1.29,1)", "-1.2"), ("ROUND(1234,-2)", "1200"), ("MOD(-3,5)", "2"), ("INT(-1.5)", "-2")
+                ("MEDIAN(B2:B5)", "2.25"), ("STDEV.S(1,2,3,4)", "1.29099444873581"), ("LARGE(B2:B5,2)", "3"), ("RANK(3,B2:B5)", "2"), ("PRODUCT(B2:B4)", "-9"), ("QUARTILE(B2:B5,1)", "0.625")
+                ("CEILING(2.1,0.5)", "2.5"), ("FLOOR(2.9,1)", "2"), ("SUBTOTAL(9,B2:B5)", "12.5"), ("GCD(12,18)", "6"), ("FACT(5)", "120"), ("COMBIN(5,2)", "10")
+            ]) == ""
+        }
+    }
+}
+
+test "chooses and compares" {
+    provide { std.tasks.PoolTasks } {
+        assert gives([
+            ("IF(B2>2,\"yes\",\"no\")", "yes"), ("IF(FALSE,1)", "FALSE"), ("IFERROR(1/0,\"-\")", "-"), ("AND(TRUE,B2=3)", "TRUE"), ("OR(1=2,\"a\"=\"A\")", "TRUE"), ("NOT(1)", "FALSE")
+            ("IFS(B2>5,1,B2>2,2)", "2"), ("SWITCH(2,1,\"a\",2,\"b\",\"c\")", "b"), ("CHOOSE(2,5,6)", "6"), ("LET(x,2,y,x*3,x+y)", "8"), ("IFNA(VLOOKUP(\"kiwi\",A2:B5,2,FALSE),0)", "0"), ("XOR(TRUE,TRUE)", "FALSE")
+            ("ISBLANK(D1)", "TRUE"), ("ISNUMBER(A2)", "FALSE"), ("D1=0", "TRUE"), ("D1=\"\"", "TRUE")
+        ]) == ""
+    }
+}
+
+test "looks up" {
+    provide { std.tasks.PoolTasks } {
+        assert gives([
+            ("VLOOKUP(\"FIG\",A2:B5,2,FALSE)", "-2"), ("INDEX(B2:B5,MATCH(\"apple\",A2:A5,0))", "1.5"), ("XLOOKUP(\"kiwi\",A2:A5,B2:B5,\"none\")", "none"), ("XLOOKUP(\"pear\",A2:A5,B2:B5,,0,-1)", "10")
+            ("MATCH(4,{1,3,5})", "2"), ("VLOOKUP(\"p*\",A2:B5,2,0)", "3"), ("LOOKUP(4,{1,3,5},{\"a\",\"b\",\"c\"})", "b"), ("HLOOKUP(\"n\",A1:C5,2,FALSE)", "3"), ("XMATCH(4,{1,3,5},1)", "3")
+            ("SUM(OFFSET(B1,1,0,2,1))", "4.5"), ("INDIRECT(\"B\"&2)", "3"), ("ROW(B7)", "7"), ("COLUMNS(A1:C1)", "3"), ("SUM(INDEX(B1:C5,0,1))", "12.5")
+        ]) == ""
+    }
+}
+
+test "tests conditions" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks } {
+            assert gives([
+                ("SUMIF(A2:A5,\"pear\",B2:B5)", "13"), ("COUNTIF(B2:B5,\">1.5\")", "2"), ("COUNTIF(A2:A5,\"*p*\")", "3"), ("SUMIFS(B2:B5,A2:A5,\"pear\",B2:B5,\"<5\")", "3"), ("AVERAGEIF(B2:B5,\">0\")", "4.83333333333333")
+                ("COUNTIFS(A2:A5,\"<>pear\")", "2"), ("MAXIFS(B2:B5,A2:A5,\"pear\")", "10"), ("COUNTIF(A1:A9,\"\")", "4"), ("SUMPRODUCT((A2:A5=\"pear\")*B2:B5)", "13"), ("COUNTIF(C2:C5,\">=\"&DATE(2024,2,1))", "2")
+            ]) == ""
+        }
+    }
+}
+
+test "works with text" {
+    provide { std.tasks.PoolTasks } {
+        assert gives([
+            ("LEFT(\"héllo\",2)", "hé"), ("MID(\"hello\",2,3)", "ell"), ("RIGHT(\"abc\")", "c"), ("LEN(\"日本\")", "2"), ("PROPER(\"john o'neil\")", "John O'Neil"), ("TRIM(\"  a  b \")", "a b"), ("SUBSTITUTE(\"a-b-c\",\"-\",\"+\",2)", "a-b+c")
+            ("SEARCH(\"L\",\"hello\")", "3"), ("FIND(\"L\",\"hello\")", "#VALUE!"), ("TEXT(1234.5,\"#,##0.00\")", "1,234.50"), ("TEXT(DATE(2024,3,5),\"yyyy-mm-dd\")", "2024-03-05"), ("TEXTJOIN(\", \",TRUE,A2:A6)", "pear, Apple, fig, pear"), ("VALUE(\"1,234\")", "1234")
+            ("TEXTBEFORE(\"a@b.c\",\"@\")", "a"), ("TEXTAFTER(\"a@b.c\",\"@\")", "b.c"), ("REPT(\"ab\",3)", "ababab"), ("EXACT(\"a\",\"A\")", "FALSE"), ("CONCAT(A2:A3)", "pearApple"), ("UPPER(\"é\")", "É"), ("DOLLAR(-5)", "($$5.00)")
+        ]) == ""
+    }
+}
+
+test "works with dates and money" {
+    provide { std.tasks.PoolTasks } {
+        assert gives([
+            ("YEAR(C2)*100+MONTH(C2)", "202401"), ("EDATE(C2,1)=C3", "TRUE"), ("EOMONTH(C4,0)-C4", "6"), ("WEEKDAY(DATE(2024,1,1))", "2"), ("WEEKDAY(DATE(2024,1,1),2)", "1"), ("DATEDIF(C4,C5,\"m\")", "2"), ("NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,31))", "23")
+            ("WORKDAY(DATE(2024,1,5),1)-DATE(2024,1,5)", "3"), ("ISOWEEKNUM(DATE(2024,12,30))", "1"), ("WEEKNUM(DATE(2024,1,7))", "2"), ("DAYS(C3,C2)", "29"), ("HOUR(0.75)", "18"), ("YEARFRAC(DATE(2024,1,1),DATE(2024,7,1))", "0.5"), ("TODAY()", "45000")
+            ("ROUND(PMT(0.05/12,360,200000),2)", "-1073.64"), ("ROUND(FV(0.06/12,10,-200,-500,1),2)", "2581.4"), ("ROUND(IRR({-100,60,60}),6)", "0.130662"), ("ROUND(NPV(0.1,-10000,3000,4200,6800),2)", "1188.44"), ("ROUND(RATE(48,-200,8000),6)", "0.007701"), ("NPER(0,-10,100)", "10")
+        ]) == ""
+    }
+}
+
+test "gives blocks" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 3", "A2 1", "A3 2", "C1 =SORT(A1:A3)", "E1 =C1#*2", "G1 =SUM(C1#)", "H1 =SEQUENCE(2,2)", "K1 =A1:A3*{1,10}"])
+        assert see(b, "C1") == "1" && see(b, "C3") == "3" && see(b, "E3") == "6" && see(b, "G1") == "6" && see(b, "I2") == "4" && see(b, "L3") == "20"
+        put(mut b, 0, "A2 9")
+        assert see(b, "C3") == "9" && see(b, "E1") == "4"
+        put(mut b, 0, "C2 x")
+        assert see(b, "C1") == "#SPILL!" && see(b, "C2") == "x"
+        put(mut b, 0, "C2 ")
+        assert see(b, "C1") == "2" && see(b, "C2") == "3"
+        let _ = b.unstep(false)
+        assert see(b, "C1") == "#SPILL!"
+        let _ = b.unstep(false)
+        assert see(b, "C2") == "3" && see(b, "C3") == "9"
+        put(mut b, 0, "N1 =FILTER(A1:A3,A1:A3>2)")
+        put(mut b, 0, "O1 =UNIQUE({1;1;2})")
+        assert see(b, "N2") == "9" && see(b, "O2") == "2" && see(b, "O3") == ""
+    }
+}
+
+test "calculates in order and finds circles" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 =B1+1", "B1 =C1*2", "C1 5"])
+        assert see(b, "A1") == "11"
+        put(mut b, 0, "C1 6")
+        assert see(b, "A1") == "13"
+        put(mut b, 0, "C1 =A1")
+        assert see(b, "A1") == "#CIRC!"
+        put(mut b, 0, "C1 1")
+        assert see(b, "A1") == "3"
+        for i in 1..3000 { put(mut b, 0, "D${i + 1} =D${i}+1") }
+        put(mut b, 0, "D1 1")
+        assert see(b, "D3000") == "3000"
+    }
+}
+
+test "types as a person does" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 12.50", "A2 $$1,200", "A3 5%", "A4 2024-03-01", "A5 '007", "A6 007", "A7 TRUE", "A8 =a1+a2", "A9 3:30 PM", "A10 1e3"])
+        assert see(b, "A2") == "$$1,200" && see(b, "A3") == "5%" && see(b, "A4") == "2024-03-01" && see(b, "A5") == "007" && see(b, "A7") == "TRUE" && src(b, "A8") == "=A1+A2" && see(b, "A9") == "3:30 PM"
+        assert b.enter(0, [Entry { r: 0, c: 0, text: "=1+" }], "Type") is .Some(_) && src(b, "A1") == "12.5"
+        put(mut b, 0, "B1 =A2*2")
+        assert see(b, "B1") == "$$2,400"
+        put(mut b, 0, "B2 =TODAY()-1")
+        assert see(b, "B2").contains("/2023")
+        // What the editor shows gives the same cell when it is typed again.
+        for i in 1..11 {
+            let was = b.sheets[0].value(i.to_u32() - 1, 0)
+            let t = src(b, "A${i}")
+            put(mut b, 0, "A${i} ${t}")
+            assert b.sheets[0].value(i.to_u32() - 1, 0).same(was)
+        }
+    }
+}
+
+test "inserts and deletes rows and columns" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 1", "A2 2", "A3 3", "B1 =SUM(A1:A3)", "C3 =A3"])
+        let _ = b.insert_rows(0, 1, 2)
+        assert src(b, "B1") == "=SUM(A1:A5)" && src(b, "C5") == "=A5" && see(b, "B1") == "6"
+        b.delete_rows(0, 4, 1)
+        assert see(b, "B1") == "3" && see(b, "C5") == ""
+        let _ = b.unstep(false)
+        assert see(b, "C5") == "3" && see(b, "B1") == "6"
+        let _ = b.unstep(false)
+        assert src(b, "B1") == "=SUM(A1:A3)" && b.sheets[0].splices.is_empty()
+        let _ = b.insert_cols(0, 0, 1)
+        assert src(b, "C1") == "=SUM(B1:B3)" && see(b, "C1") == "6"
+        b.delete_cols(0, 1, 1)
+        assert src(b, "B1") == "=SUM(#REF!)" && see(b, "B1") == "#REF!"
+        let _ = b.unstep(false)
+        assert see(b, "C1") == "6"
+        let _ = b.unstep(true)
+        assert see(b, "B1") == "#REF!"
+    }
+}
+
+test "sorts" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 n", "B1 x", "A2 3", "B2 =A2*2", "A3 1", "B3 =A3*2", "A4 2", "B4 =A4*2", "D3 stay"])
+        b.sort(0, area("A2:B4"), [SortKey { col: 0 }], "Sort")
+        assert see(b, "A2") == "1" && see(b, "B2") == "2" && src(b, "B4") == "=A4*2" && see(b, "D3") == "stay"
+        let _ = b.unstep(false)
+        assert see(b, "A2") == "3" && see(b, "B2") == "6"
+        b.sort(0, area("A2:D4"), [SortKey { col: 0, falling: true }], "Sort")
+        assert see(b, "A3") == "2" && src(b, "B3") == "=A3*2" && see(b, "B3") == "4" && see(b, "D4") == "stay"
+        assert b.sheets[0].block_at(2, 0) == area("A1:B4") && b.has_header(0, area("A1:B4"))
+    }
+}
+
+test "copies, cuts and fills" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 1", "A2 2", "B1 =A1*10", "C1 =B1", "D1 Mon", "E1 Item 1", "F1 2024-01-31", "F2 2024-02-29", "G1 a"])
+        let k = b.clip(0, area("B1"))
+        let _ = b.paste(0, area("B2"), k, .All)
+        assert src(b, "B2") == "=A2*10" && see(b, "B2") == "20"
+        k = b.clip(0, area("B1"))
+        k.cut = true
+        let _ = b.paste(0, area("H5"), k, .All)
+        assert src(b, "H5") == "=A1*10" && src(b, "C1") == "=H5" && see(b, "C1") == "10" && see(b, "B1") == ""
+        let _ = b.unstep(false)
+        assert src(b, "C1") == "=B1" && see(b, "C1") == "10"
+        b.fill(0, area("A1:A2"), area("A1:A5"))
+        b.fill(0, area("D1"), area("D1:D8"))
+        b.fill(0, area("E1"), area("E1:E3"))
+        b.fill(0, area("F1:F2"), area("F1:F4"))
+        b.fill(0, area("B1"), area("B1:B4"))
+        b.fill(0, area("G1"), area("G1:G3"))
+        assert see(b, "A5") == "5" && see(b, "D8") == "Mon" && see(b, "D3") == "Wed" && see(b, "E3") == "Item 3" && src(b, "B4") == "=A4*10" && see(b, "G3") == "a"
+        k = b.clip(0, area("A1:B2"))
+        assert k.text == "1\t10\n2\t20"
+        let _ = b.paste(0, area("J1:J4"), k, .Values)
+        assert see(b, "K4") == "20" && src(b, "K4") == "20"
+        let _ = b.paste_text(0, area("M1"), "x\t5%\r\n\"two\nlines\"\t=1+1\r\n")
+        assert see(b, "N1") == "5%" && see(b, "M2") == "two\nlines" && see(b, "N2") == "2" && see(b, "M3") == ""
+    }
+}
+
+test "changes looks" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 1.5", "B2 x"])
+        b.restyle(0, [area("A1:B2")], "Bold") { st => st.bold = true }
+        assert b.style_of(b.sheets[0].style(1, 1)).bold && b.style_of(b.sheets[0].style(0, 1)).bold && !b.style_of(b.sheets[0].style(2, 0)).bold
+        b.restyle(0, [Area { r0: 0, r1: MAX_ROWS - 1, c0: 2, c1: 2 }], "Fill") { st => st.fill = 0xffffff00 }
+        put(mut b, 0, "C9 1")
+        assert b.style_of(b.sheets[0].style(8, 2)).fill == 0xffffff00 && b.style_of(b.sheets[0].style(100, 2)).fill == 0xffffff00
+        b.set_format(0, [area("A1")], "0.00")
+        b.more_decimals(0, [area("A1")], (0, 0), 1)
+        assert see(b, "A1") == "1.500"
+        assert with_decimals("$$#,##0.00;[Red]-$$#,##0.00", 0) == "$$#,##0;[Red]-$$#,##0"
+        for _ in 0..4 { let _ = b.unstep(false) }
+        let _ = b.unstep(false)
+        assert !b.style_of(b.sheets[0].style(0, 0)).bold && see(b, "A1") == "1.5"
+    }
+}
+
+test "handles sheets" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 5"])
+        let _ = b.add_sheet("My Data", 1)
+        put(mut b, 1, "A1 =Sheet1!A1*2")
+        put(mut b, 0, "B1 ='My Data'!A1+1")
+        assert b.shown_at(0, 0, 1) == "11"
+        b.rename_sheet(1, "Other")
+        assert b.input_at(0, 0, 1) == "=Other!A1+1" && b.shown_at(0, 0, 1) == "11"
+        let _ = b.copy_sheet(1)
+        assert b.sheets[2].name == "Other 2" && b.shown_at(2, 0, 0) == "10"
+        b.delete_sheet(1)
+        assert b.shown_at(0, 0, 1) == "#REF!" && b.sheets.len() == 2
+        let _ = b.unstep(false)
+        assert b.shown_at(0, 0, 1) == "11" && b.sheets.len() == 3
+        assert b.sheet_name_error("sheet1", .None) is .Some(_) && b.sheet_name_error("a/b", .None) is .Some(_) && b.sheet_name_error("Fine", .None) is .None
+        b.move_sheet(0, 2)
+        assert b.sheets[2].name == "Sheet1" && b.shown_at(2, 0, 1) == "11"
+    }
+}
+
+test "finds, replaces and adds up" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 Apple", "A2 pineapple", "A3 =\"app\"&\"le\"", "B1 1", "B2 2", "B3 3"])
+        assert b.find_text(0, "APPLE", 9).len() == 3 && b.replace_text(0, "apple", "fig", .None) == 2 && see(b, "A2") == "pinefig"
+        let t = b.tally(0, [area("A1:B3")])
+        assert t.sum == 6.0 && t.cells == 6 && t.numbers == 3 && b.sheets[0].sum_for(3, 1) == "=SUM(B1:B3)"
+    }
+}
+
+test "filters" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 n", "A2 1", "A3 2", "A4 3", "B1 =SUBTOTAL(9,A2:A4)"])
+        b.set_filter(0, .Some(area("A1:A4")))
+        b.show_rows(0) { r => r != 2 }
+        assert b.sheets[0].hides(2)
+        b.set_filter(0, .None)
+        assert !b.sheets[0].hides(2)
+    }
+}
+
+test "totals stay below the rows when they are sorted or filtered" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.tasks.PoolTasks } {
+            let b = made(["A1 name", "B1 n", "A2 x", "B2 3", "A3 y", "B3 1", "A4 z", "B4 2", "A5 Total", "B5 =SUM(B2:B4)", "C5 =A5"])
+            assert b.sheets[0].without_totals(area("A2:B5")) == area("A2:B4") && b.sheets[0].without_totals(area("A1:B5")) == area("A1:B4")
+            let c = made(["B2 1", "C2 =SUM(B$$2:B2)", "B3 2", "C3 =SUM(B$$2:B3)", "B4 3", "C4 =SUM(B$$2:B4)"])
+            assert c.sheets[0].without_totals(area("B2:C4")) == area("B2:C4")
+        }
+    }
+}
+
+test "a file with a column without a name has a header" {
+    provide { std.tasks.PoolTasks } {
+        let b = made(["A1 id", "B1 n", "A2 1", "B2 2", "A3 2", "B3 5", "D2 9"])
+        assert b.has_header(0, area("A1:D3")) && !b.has_header(0, area("A2:D3"))
+    }
+}

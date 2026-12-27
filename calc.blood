@@ -1,0 +1,212 @@
+/// Calculates the formulas that a change touches, each after the ones it reads.
+namespace bloodsheet
+
+/// A formula, by the places of its sheet and of itself.
+@derive(Copy, Eq)
+priv struct At { sheet: u64, f: u64 }
+
+/// Rounds of finding formulas before all of them count as touched.
+priv const MARK_ROUNDS: u64 = 64
+
+/// Marks the formulas that read these cells, and those that read their results, and so on.
+priv fn mark(mut b: Book, move areas: Vec<Dep>) {
+    let round: u64 = 0
+    while !areas.is_empty() {
+        round += 1
+        if round > MARK_ROUNDS || areas.len() > 256 {
+            mark_all(mut b)
+            return
+        }
+        let next: Vec<Dep> = []
+        for si in 0..b.sheets.len() {
+            let id = b.sheets[si].id
+            for f in mut b.sheets[si].forms {
+                if !f.live || !(f.state is .Clean) { continue }
+                let hit = false
+                for a in areas {
+                    for d in f.p.deps { if d.sheet == a.sheet && d.area.meets(a.area) { hit = true } }
+                    if f.wants is .Some(w) && a.sheet == id && w.meets(a.area) { hit = true }
+                    if hit { break }
+                }
+                if !hit { continue }
+                f.state = .Dirty
+                next.push(Dep { sheet: id, area: Area { r0: f.row, c0: f.col, r1: f.row + f.rows - 1, c1: f.col + f.cols - 1 } })
+            }
+        }
+        areas = next
+    }
+}
+
+priv fn mark_all(mut b: Book) {
+    for s in mut b.sheets { for f in mut s.forms { if f.live { f.state = .Dirty } } }
+}
+
+pub fn Book.recalc(mut b: Book, areas: Vec<Dep>, all: bool) needs { std.tasks.Tasks } {
+    let first = areas.clone()
+    for si in 0..b.sheets.len() {
+        let id = b.sheets[si].id
+        for f in mut b.sheets[si].forms {
+            if f.live && (f.p.volatile || f.state is .Dirty) {
+                f.state = .Dirty
+                first.push(Dep { sheet: id, area: Area { r0: f.row, c0: f.col, r1: f.row + f.rows - 1, c1: f.col + f.cols - 1 } })
+            }
+        }
+    }
+    if all { mark_all(mut b) } else { mark(mut b, first) }
+    // A result that fills more cells changes what other formulas read.
+    for _ in 0..8 {
+        let filled: Vec<Dep> = []
+        run(mut b, mut filled)
+        if filled.is_empty() { break }
+        mark(mut b, filled)
+    }
+}
+
+priv fn run(mut b: Book, mut filled: Vec<Dep>) needs { std.tasks.Tasks } {
+    let c = Ctx { seed: b.seed }
+    let stack: Vec<At> = []
+    for si in 0..b.sheets.len() {
+        for fi in 0..b.sheets[si].forms.len() {
+            if !b.sheets[si].forms[fi].live || !(b.sheets[si].forms[fi].state is .Dirty) { continue }
+            stack.push(At { sheet: si, f: fi })
+            while !stack.is_empty() {
+                let at = stack[stack.len() - 1]
+                if b.sheets[at.sheet].forms[at.f].state is .Clean {
+                    stack.truncate(stack.len() - 1)
+                    continue
+                }
+                let circle = false
+                let before = stack.len()
+                if b.sheets[at.sheet].forms[at.f].state is .Dirty {
+                    b.sheets[at.sheet].forms[at.f].state = .Busy
+                    circle = push_needs(b, at, mut stack)
+                    if stack.len() > before { continue }
+                }
+                if circle || stands_in_circle(b, at) {
+                    store(mut b, at, .One(.Bad(.Circular)), mut filled)
+                    stack.truncate(before - 1)
+                    continue
+                }
+                if b.sheets[at.sheet].forms[at.f].p.opaque {
+                    b.sheets[at.sheet].forms[at.f].stale = true
+                    b.sheets[at.sheet].forms[at.f].state = .Clean
+                    let r = b.sheets[at.sheet].forms[at.f].row
+                    let k = b.sheets[at.sheet].forms[at.f].col
+                    // Without an old result there is nothing to show but that it has none.
+                    if b.sheets[at.sheet].value(r, k) is .Empty { store(mut b, at, .One(.Bad(.Name)), mut filled) }
+                    stack.truncate(before - 1)
+                    continue
+                }
+                c.start(b, at.sheet, at.f)
+                let v = eval(b, mut c, b.sheets[at.sheet].forms[at.f].p.nodes, b.sheets[at.sheet].forms[at.f].p.root)
+                if !c.blocked.is_empty() {
+                    // It found out only now what it reads, as OFFSET does.
+                    let again = false
+                    for x in c.blocked {
+                        if b.sheets[x.0].forms[x.1].state is .Dirty { stack.push(At { sheet: x.0, f: x.1 }) } else { again = true }
+                    }
+                    if !again { continue }
+                    v = .One(.Bad(.Circular))
+                }
+                store(mut b, at, v, mut filled)
+                stack.truncate(before - 1)
+            }
+        }
+    }
+    b.seed = c.seed
+}
+
+/// Pushes the formulas that this one reads and that wait. Answers whether one of them waits for it.
+priv fn push_needs(b: Book, at: At, mut stack: Vec<At>) -> bool {
+    let circle = false
+    for d in b.sheets[at.sheet].forms[at.f].p.deps {
+        let .Some(si) = b.index(d.sheet) else { continue }
+        if d.area.is_cell() {
+            let m = b.sheets[si].mark_at(d.area.r0.to_u64(), d.area.c0.to_u64())
+            if m != 0 {
+                let f = (m & ~FILLED).to_u64() - 1
+                if b.sheets[si].forms[f].state is .Dirty { stack.push(At { sheet: si, f }) } else if b.sheets[si].forms[f].state is .Busy { circle = true }
+            }
+            continue
+        }
+        let s = b.sheets[si]
+        for c in d.area.c0.to_u64()..std.num.min(d.area.c1.to_u64() + 1, s.in_col.len()) {
+            if s.in_col[c] == 0 { continue }
+            s.each_mark(d.area.r0.to_u64(), d.area.r1.to_u64() + 1, c) { m =>
+                let f = (m & ~FILLED).to_u64() - 1
+                if s.forms[f].state is .Dirty { stack.push(At { sheet: si, f }) } else if s.forms[f].state is .Busy { circle = true }
+            }
+        }
+    }
+    circle
+}
+
+/// Whether a formula still reads one that waits for it, after all it reads had their turn.
+priv fn stands_in_circle(b: Book, at: At) -> bool {
+    let none: Vec<At> = []
+    push_needs(b, at, mut none)
+}
+
+/// Writes a result into the formula's cell, and the cells around it if it has more than one value.
+priv fn store(mut b: Book, at: At, move v: Val, mut filled: Vec<Dep>) {
+    let id = b.sheets[at.sheet].id
+    let r = b.sheets[at.sheet].forms[at.f].row
+    let c = b.sheets[at.sheet].forms[at.f].col
+    let had = Area { r0: r, c0: c, r1: r + b.sheets[at.sheet].forms[at.f].rows - 1, c1: c + b.sheets[at.sheet].forms[at.f].cols - 1 }
+    b.sheets[at.sheet].forms[at.f].state = .Clean
+    b.sheets[at.sheet].forms[at.f].wants = .None
+    let (rows, cols) = v.size(b)
+    if !b.sheets[at.sheet].forms[at.f].multi || (rows == 1 && cols == 1) {
+        let one = v.single(b, r, c)
+        // A formula that reads an empty cell gives 0.
+        if one is .Empty { one = .Num(0.0) }
+        unfill(mut b.sheets[at.sheet], at.f)
+        write(mut b.sheets[at.sheet], at.f, move one)
+        if !had.is_cell() { filled.push(Dep { sheet: id, area: had }) }
+        return
+    }
+    let grid = v.cells(b)
+    unfill(mut b.sheets[at.sheet], at.f)
+    let r1 = r.to_u64() + rows.to_u64() - 1
+    let c1 = c.to_u64() + cols.to_u64() - 1
+    let room = r1 < b.sheets[at.sheet].limit().to_u64() && c1 < MAX_COLS.to_u64()
+    let area = Area { r0: r, c0: c, r1: std.num.min(r1, b.sheets[at.sheet].limit().to_u64() - 1).to_u32(), c1: std.num.min(c1, MAX_COLS.to_u64() - 1).to_u32() }
+    if room {
+        for i in r..area.r1 + 1 {
+            for j in c..area.c1 + 1 {
+                if i == r && j == c { continue }
+                if b.sheets[at.sheet].cell(i, j) is .Some(x) && (!(x.v is .Empty) || x.f != 0) { room = false }
+            }
+        }
+    }
+    if !room {
+        b.sheets[at.sheet].forms[at.f].wants = .Some(area)
+        write(mut b.sheets[at.sheet], at.f, .Bad(.Spill))
+        if !had.is_cell() { filled.push(Dep { sheet: id, area: had }) }
+        return
+    }
+    let mark_ = (at.f.to_u32() + 1) | FILLED
+    for i in 0..rows {
+        for j in 0..cols {
+            let one = grid[i.to_u64() * cols.to_u64() + j.to_u64()].clone()
+            if one is .Empty { one = .Num(0.0) }
+            if i == 0 && j == 0 {
+                write(mut b.sheets[at.sheet], at.f, move one)
+                continue
+            }
+            let s = match b.sheets[at.sheet].cell(r + i, c + j) { .Some(x) => x.s, .None => 0 }
+            set_cell(mut b.sheets[at.sheet], r + i, c + j, Cell { v: move one, f: mark_, s })
+        }
+    }
+    b.sheets[at.sheet].forms[at.f].rows = rows
+    b.sheets[at.sheet].forms[at.f].cols = cols
+    if had != area { filled.push(Dep { sheet: id, area: had.join(area) }) }
+}
+
+priv fn write(mut s: Sheet, f: u64, move v: Value) {
+    if s.forms[f].v.same(v) { return }
+    s.forms[f].v = move v
+    note_col(mut s, s.forms[f].col)
+    s.cells_changed = true
+    s.rev += 1
+}

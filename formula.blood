@@ -1,0 +1,702 @@
+/// Formulas: their tokens, their tree, and how their references move with the cells.
+namespace bloodsheet
+
+@derive(Copy, Eq, Show)
+pub enum TokKind { Num, Str, Name, Ref, Fault, Op, Open, Close, Comma, Semicolon, BraceOpen, BraceClose, Unknown }
+
+/// A part of a formula's text. In a reference, `cells` is where the part after the sheet starts.
+@derive(Copy, Eq, Show)
+pub struct Token { pub kind: TokKind, pub from: u64, pub to: u64, pub cells: u64 }
+
+priv fn is_name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '$' || c == '\\' || c >= 128 }
+
+/// The end of a reference that starts at `at`, or `at` if there is none.
+priv fn scan_ref(s: str, at: u64) -> u64 {
+    let .Some(a) = scan_corner(s, at) else { return at }
+    if a.next < s.len() && s.byte(a.next) == ':' {
+        if scan_corner(s, a.next + 1) is .Some(b) {
+            let ends = b.next == s.len() || !(is_name_byte(s.byte(b.next)) || s.byte(b.next) == '(')
+            if ends && (a.row < 0) == (b.row < 0) && (a.col < 0) == (b.col < 0) { return b.next }
+        }
+    }
+    if a.row < 0 || a.col < 0 { return at }
+    if a.next < s.len() && (is_name_byte(s.byte(a.next)) || s.byte(a.next) == '(' || s.byte(a.next) == '!') { return at }
+    a.next
+}
+
+pub fn tokens(s: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let from = i
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            i += 1
+            continue
+        }
+        let kind: TokKind = .Op
+        let cells = from
+        if c == '"' {
+            kind = .Unknown
+            i += 1
+            while i < s.len() {
+                if s.byte(i) == '"' {
+                    if i + 1 < s.len() && s.byte(i + 1) == '"' { i += 2 } else {
+                        i += 1
+                        kind = .Str
+                        break
+                    }
+                } else { i += 1 }
+            }
+        } else if c == '\'' {
+            kind = .Unknown
+            i += 1
+            while i < s.len() {
+                if s.byte(i) == '\'' {
+                    if i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 2 } else { break }
+                } else { i += 1 }
+            }
+            if i + 1 < s.len() && s.byte(i + 1) == '!' {
+                cells = i + 2
+                let end = scan_ref(s, cells)
+                if end > cells {
+                    kind = .Ref
+                    i = end
+                } else if fold_at(s, cells, "#REF!") {
+                    kind = .Fault
+                    i = cells + 5
+                } else { i = cells }
+            } else { i = std.num.min(i + 1, s.len()) }
+        } else if c == '(' || c == ')' || c == ',' || c == ';' || c == '{' || c == '}' {
+            kind = if c == '(' { .Open } else if c == ')' { .Close } else if c == ',' { .Comma } else if c == ';' { .Semicolon } else if c == '{' { .BraceOpen } else { .BraceClose }
+            i += 1
+        } else if c == '#' {
+            kind = .Unknown
+            i += 1
+            for f in ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#CIRC!", "#SPILL!"] {
+                if fold_at(s, from, f) {
+                    kind = .Fault
+                    i = from + f.len()
+                }
+            }
+            // After a reference, `#` stands for all the cells that its formula fills.
+            if kind is .Unknown && out.len() > 0 && out[out.len() - 1].kind is .Ref && out[out.len() - 1].to == from { kind = .Op }
+        } else if scan_ref(s, i) > i {
+            kind = .Ref
+            i = scan_ref(s, i)
+        } else if std.text.is_ascii_digit(c) || (c == '.' && i + 1 < s.len() && std.text.is_ascii_digit(s.byte(i + 1))) {
+            kind = .Num
+            while i < s.len() && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+            if i < s.len() && std.text.ascii_lower(s.byte(i)) == 'e' {
+                let j = i + 1
+                if j < s.len() && (s.byte(j) == '+' || s.byte(j) == '-') { j += 1 }
+                if j < s.len() && std.text.is_ascii_digit(s.byte(j)) {
+                    while j < s.len() && std.text.is_ascii_digit(s.byte(j)) { j += 1 }
+                    i = j
+                }
+            }
+        } else if is_name_byte(c) {
+            kind = .Name
+            while i < s.len() && is_name_byte(s.byte(i)) { i += 1 }
+            if i < s.len() && s.byte(i) == '!' {
+                cells = i + 1
+                let end = scan_ref(s, cells)
+                if end > cells {
+                    kind = .Ref
+                    i = end
+                } else if fold_at(s, cells, "#REF!") {
+                    kind = .Fault
+                    i = cells + 5
+                } else {
+                    kind = .Unknown
+                    i = cells
+                }
+            } else if i < s.len() && s.byte(i) == '[' { kind = .Unknown }
+        } else {
+            i += 1
+            if i < s.len() && ((c == '<' && (s.byte(i) == '=' || s.byte(i) == '>')) || (c == '>' && s.byte(i) == '=')) { i += 1 }
+            if !("+-*/^&=<>%@:".contains(cut(s, from, from + 1))) { kind = .Unknown }
+        }
+        while !s.is_char_boundary(i) { i += 1 }
+        out.push(Token { kind, from, to: i, cells })
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Op { Add, Sub, Mul, Div, Pow, Join, Eq, Ne, Lt, Le, Gt, Ge }
+
+pub enum Node {
+    Lit(Value)
+    /// An argument that was left out, as in `IF(A1,,2)`.
+    Missing
+    Cells { sheet: u32, area: Area }
+    /// All that the formula in a cell fills: `A1#`.
+    Filled { sheet: u32, r: u32, c: u32 }
+    Grid { rows: u32, cols: u32, cells: Vec<Value> }
+    Neg(u32)
+    Percent(u32)
+    /// `@`: one cell of a block.
+    One(u32)
+    Bin { op: Op, a: u32, b: u32 }
+    /// A function, by its place in `FUNCTIONS`.
+    Call { f: u32, args: Vec<u32> }
+    /// A name that LET gives, by its place.
+    Var(u32)
+}
+
+/// Cells that a formula reads, on the sheet with this id.
+@derive(Copy, Eq)
+pub struct Dep { pub sheet: u32, pub area: Area }
+
+pub struct Parsed {
+    pub nodes: Vec<Node> = []
+    pub root: u32 = 0
+    pub deps: Vec<Dep> = []
+    pub volatile: bool = false
+    /// It has a part that Bloodsheet cannot calculate, so its last result stays.
+    pub opaque: bool = false
+    /// Why it is not a formula at all.
+    pub wrong: Option<str> = .None
+}
+
+/// What names in a formula stand for.
+pub struct Scope { pub sheets: Vec<(str, u32)>, pub names: Vec<Defined> }
+
+/// A name that the workbook gives to some cells or to a formula. `sheet` is 0 for all sheets.
+pub struct Defined { pub name: str, pub src: str, pub sheet: u32 = 0, pub attrs: str = "" }
+
+priv struct Reader { src: str, toks: Vec<Token>, at: u64, home: u32, out: Parsed, vars: Vec<str>, depth: u64 }
+
+pub fn sheet_of_ref(src: str, t: Token) -> str {
+    if t.cells == t.from { return "" }
+    let raw = cut(src, t.from, t.cells - 1)
+    if raw.len() >= 2 && raw.byte(0) == '\'' { return cut(raw, 1, raw.len() - 1).replace("''", "'") }
+    raw
+}
+
+pub fn Scope.find(s: Scope, name: str) -> Option<u32> {
+    for x in s.sheets { if std.text.eq_ignore_ascii_case(x.0, name) || std.text.lower(x.0) == std.text.lower(name) { return .Some(x.1) } }
+    .None
+}
+
+pub fn parse_formula(src: str, home: u32, scope: Scope) -> Parsed {
+    let r = Reader { src: src.clone(), toks: tokens(src), at: 0, home, out: Parsed {}, vars: [], depth: 0 }
+    if r.toks.is_empty() { return Parsed { wrong: .Some("The formula is empty.") } }
+    let root = read_expr(mut r, scope, 0)
+    if r.at < r.toks.len() && r.out.wrong is .None && !r.out.opaque {
+        let t = r.toks[r.at]
+        if t.kind is .Unknown { r.out.opaque = true } else { r.out.wrong = .Some("Unexpected “${cut(src, t.from, t.to)}” in the formula.") }
+    }
+    if r.out.opaque && r.out.wrong is .None { r.out.wrong = unfinished(src, r.toks) }
+    r.out.root = root
+    r.out
+}
+
+/// What is wrong with a formula that Bloodsheet cannot calculate but is sure to be incomplete.
+priv fn unfinished(src: str, toks: Vec<Token>) -> Option<str> {
+    let open: i64 = 0
+    for t in toks {
+        if t.kind is .Open { open += 1 }
+        if t.kind is .Close { open -= 1 }
+        if open < 0 { return .Some("There is a “)” too many.") }
+    }
+    if open > 0 { return .Some("A “)” is missing.") }
+    let n = toks.len()
+    if n > 0 && toks[n - 1].kind is .Op && cut(src, toks[n - 1].from, toks[n - 1].to) != "%" { return .Some("The formula ends too early.") }
+    .None
+}
+
+priv fn node(mut r: Reader, move n: Node) -> u32 {
+    r.out.nodes.push(n)
+    r.out.nodes.len().to_u32() - 1
+}
+
+priv fn wrong(mut r: Reader, why: str) -> u32 {
+    if r.out.wrong is .None { r.out.wrong = .Some(why.clone()) }
+    r.at = r.toks.len()
+    node(mut r, .Missing)
+}
+
+priv fn opaque(mut r: Reader) -> u32 {
+    r.out.opaque = true
+    r.at = r.toks.len()
+    node(mut r, .Lit(.Bad(.Name)))
+}
+
+priv fn op_at(r: Reader) -> Option<(Op, u8)> {
+    if r.at >= r.toks.len() { return .None }
+    let t = r.toks[r.at]
+    if !(t.kind is .Op) { return .None }
+    let s = cut(r.src, t.from, t.to)
+    match s {
+        "=" => .Some((.Eq, 1)), "<>" => .Some((.Ne, 1)), "<" => .Some((.Lt, 1)), "<=" => .Some((.Le, 1)), ">" => .Some((.Gt, 1)), ">=" => .Some((.Ge, 1))
+        "&" => .Some((.Join, 2)), "+" => .Some((.Add, 3)), "-" => .Some((.Sub, 3)), "*" => .Some((.Mul, 4)), "/" => .Some((.Div, 4)), "^" => .Some((.Pow, 5))
+        _ => .None
+    }
+}
+
+priv fn read_expr(mut r: Reader, scope: Scope, least: u8) -> u32 {
+    r.depth += 1
+    if r.depth > 200 { return wrong(mut r, "The formula is nested too deep.") }
+    let left = read_unary(mut r, scope)
+    while op_at(r) is .Some(o) {
+        if o.1 < least { break }
+        r.at += 1
+        let right = read_expr(mut r, scope, o.1 + 1)
+        left = node(mut r, .Bin { op: o.0, a: left, b: right })
+    }
+    r.depth -= 1
+    left
+}
+
+priv fn read_unary(mut r: Reader, scope: Scope) -> u32 {
+    if r.at >= r.toks.len() { return wrong(mut r, "The formula ends too early.") }
+    let t = r.toks[r.at]
+    let c = r.src.byte(t.from)
+    if t.kind is .Op && (c == '-' || c == '+' || c == '@') {
+        r.at += 1
+        r.depth += 1
+        if r.depth > 200 { return wrong(mut r, "The formula is nested too deep.") }
+        let x = read_unary(mut r, scope)
+        r.depth -= 1
+        return if c == '-' { node(mut r, .Neg(x)) } else if c == '@' { node(mut r, .One(x)) } else { x }
+    }
+    let x = read_atom(mut r, scope)
+    while r.at < r.toks.len() && r.toks[r.at].kind is .Op {
+        let p = r.src.byte(r.toks[r.at].from)
+        if p == '%' {
+            r.at += 1
+            x = node(mut r, .Percent(x))
+        } else if p == ':' { return opaque(mut r) } else { break }
+    }
+    x
+}
+
+priv fn area_of(a: Corner, b: Corner) -> Area {
+    let r0 = if a.row < 0 { 0 } else { a.row.to_u32() }
+    let r1 = if b.row < 0 { MAX_ROWS - 1 } else { b.row.to_u32() }
+    let c0 = if a.col < 0 { 0 } else { a.col.to_u32() }
+    let c1 = if b.col < 0 { MAX_COLS - 1 } else { b.col.to_u32() }
+    Area.of(r0, c0, r1, c1).whole()
+}
+
+/// The cells that the text between two places names.
+pub fn read_ref(src: str, from: u64, to: u64) -> Option<Area> {
+    let .Some(a) = scan_corner(src, from) else { return .None }
+    if a.next >= to { return .Some(area_of(a, a)) }
+    let .Some(b) = scan_corner(src, a.next + 1) else { return .None }
+    .Some(area_of(a, b))
+}
+
+priv fn read_atom(mut r: Reader, scope: Scope) -> u32 {
+    if r.at >= r.toks.len() { return wrong(mut r, "The formula ends too early.") }
+    let t = r.toks[r.at]
+    let text = cut(r.src, t.from, t.to)
+    r.at += 1
+    match t.kind {
+        .Num => {
+            let v = (try std.num.parse_f64(text)).ok() ?? std.f64.NAN
+            if !std.f64.is_finite(v) { return wrong(mut r, "“${text}” is not a number.") }
+            node(mut r, .Lit(.Num(v)))
+        }
+        .Str => node(mut r, .Lit(.Text(cut(text, 1, text.len() - 1).replace("\"\"", "\""))))
+        .Fault => {
+            let mark = text.find("#") ?? 0
+            node(mut r, .Lit(.Bad(parse_fault(text[mark..]) ?? .Ref)))
+        }
+        .Ref => {
+            let sheet = r.home
+            if t.cells > t.from {
+                let name = sheet_of_ref(r.src, t)
+                let .Some(id) = scope.find(name) else {
+                    if name.contains(":") || name.contains("[") { return opaque(mut r) }
+                    return node(mut r, .Lit(.Bad(.Ref)))
+                }
+                sheet = id
+            }
+            let .Some(area) = read_ref(r.src, t.cells, t.to) else { return opaque(mut r) }
+            r.out.deps.push(Dep { sheet, area })
+            if r.at < r.toks.len() && r.toks[r.at].kind is .Op && r.src.byte(r.toks[r.at].from) == '#' {
+                r.at += 1
+                // What it fills is not known yet, so it depends on what happens anywhere.
+                r.out.volatile = true
+                return node(mut r, .Filled { sheet, r: area.r0, c: area.c0 })
+            }
+            node(mut r, .Cells { sheet, area })
+        }
+        .Open => {
+            let x = read_expr(mut r, scope, 0)
+            if r.at >= r.toks.len() { return x }
+            if !(r.toks[r.at].kind is .Close) { return if r.toks[r.at].kind is .Comma | .Unknown { opaque(mut r) } else { wrong(mut r, "A “)” is missing.") } }
+            r.at += 1
+            x
+        }
+        .BraceOpen => read_grid(mut r)
+        .Name => read_name(mut r, scope, text)
+        .Unknown => opaque(mut r)
+        _ => wrong(mut r, "Unexpected “${text}” in the formula.")
+    }
+}
+
+/// `{1,2;3,4}`
+priv fn read_grid(mut r: Reader) -> u32 {
+    let cells: Vec<Value> = []
+    let rows: u32 = 1
+    let minus = false
+    while r.at < r.toks.len() {
+        let t = r.toks[r.at]
+        let text = cut(r.src, t.from, t.to)
+        r.at += 1
+        match t.kind {
+            .Num => {
+                let v = std.num.parse_f64(text) ?? 0.0
+                cells.push(.Num(if minus { 0.0 - v } else { v }))
+                minus = false
+            }
+            .Str => cells.push(.Text(cut(text, 1, text.len() - 1).replace("\"\"", "\"")))
+            .Name => cells.push(read_input(text).v.clone())
+            .Fault => cells.push(.Bad(parse_fault(text) ?? .Ref))
+            .Op => minus = text == "-"
+            .Comma => {}
+            .Semicolon => rows += 1
+            .BraceClose => {
+                let n = cells.len().to_u32()
+                if n == 0 || n % rows != 0 { return wrong(mut r, "The rows between { and } have different lengths.") }
+                return node(mut r, .Grid { rows, cols: n / rows, cells })
+            }
+            _ => return wrong(mut r, "Unexpected “${text}” between { and }.")
+        }
+    }
+    wrong(mut r, "A “}” is missing.")
+}
+
+priv fn read_name(mut r: Reader, scope: Scope, text: str) -> u32 {
+    let call = r.at < r.toks.len() && r.toks[r.at].kind is .Open
+    if !call {
+        let i = r.vars.len()
+        while i > 0 {
+            i -= 1
+            if std.text.eq_ignore_ascii_case(r.vars[i], text) { return node(mut r, .Var(i.to_u32())) }
+        }
+        if std.text.eq_ignore_ascii_case(text, "TRUE") { return node(mut r, .Lit(.Bool(true))) }
+        if std.text.eq_ignore_ascii_case(text, "FALSE") { return node(mut r, .Lit(.Bool(false))) }
+        for pass in 0..2 {
+            for d in scope.names {
+                if d.sheet == (if pass == 0 { r.home } else { 0 }) && std.text.eq_ignore_ascii_case(d.name, text) { return read_defined(mut r, scope, d) }
+            }
+        }
+        return node(mut r, .Lit(.Bad(.Name)))
+    }
+    let plain_name = bare_function(text)
+    let .Some(at) = find_function(plain_name) else {
+        // A file may use a function that only Excel has. A person who types one wants to know.
+        return opaque(mut r)
+    }
+    let info = FUNCTIONS[at]
+    if info.volatile { r.out.volatile = true }
+    r.at += 1
+    let args: Vec<u32> = []
+    let let_vars = r.vars.len()
+    let closed = false
+    if r.at < r.toks.len() && r.toks[r.at].kind is .Close {
+        r.at += 1
+        closed = true
+    }
+    while !closed && r.at < r.toks.len() {
+        let k = r.toks[r.at].kind
+        if k is .Comma {
+            args.push(node(mut r, .Missing))
+            r.at += 1
+            if r.at >= r.toks.len() || r.toks[r.at].kind is .Close {
+                args.push(node(mut r, .Missing))
+                r.at += 1
+                break
+            }
+            continue
+        }
+        if info.id is .Let && args.len() % 2 == 0 && k is .Name && r.at + 1 < r.toks.len() && r.toks[r.at + 1].kind is .Comma {
+            // A name of LET counts from after its value.
+            let name = cut(r.src, r.toks[r.at].from, r.toks[r.at].to)
+            r.at += 2
+            args.push(node(mut r, .Var(r.vars.len().to_u32())))
+            args.push(read_expr(mut r, scope, 0))
+            r.vars.push(name)
+        } else { args.push(read_expr(mut r, scope, 0)) }
+        if r.at >= r.toks.len() { break }
+        let next = r.toks[r.at].kind
+        if next is .Close {
+            r.at += 1
+            break
+        }
+        if !(next is .Comma) { return if next is .Unknown { opaque(mut r) } else { wrong(mut r, "A “,” or a “)” is missing after an argument of ${info.name}.") } }
+        r.at += 1
+        if r.at < r.toks.len() && r.toks[r.at].kind is .Close {
+            args.push(node(mut r, .Missing))
+            r.at += 1
+            break
+        }
+    }
+    r.vars.truncate(let_vars)
+    if r.out.wrong is .None && !r.out.opaque {
+        if args.len() < info.least { return wrong(mut r, "${info.name} needs more arguments: ${info.name}(${info.args}).") }
+        if args.len() > info.most { return wrong(mut r, "${info.name} takes fewer arguments: ${info.name}(${info.args}).") }
+    }
+    node(mut r, .Call { f: at.to_u32(), args })
+}
+
+/// A function's name without the prefix that files write.
+pub fn bare_function(name: str) -> str {
+    let s = name.clone()
+    for prefix in ["_xlfn.", "_xlws."] { if s.len() > prefix.len() && fold_at(s, 0, prefix) { s = cut(s, prefix.len(), s.len()) } }
+    s
+}
+
+/// Reads the cells or the formula of a name in its place.
+priv fn read_defined(mut r: Reader, scope: Scope, d: Defined) -> u32 {
+    r.depth += 10
+    if r.depth > 200 { return opaque(mut r) }
+    let src = std.mem.replace(mut r.src, d.src.clone())
+    let toks = std.mem.replace(mut r.toks, tokens(d.src))
+    let at = r.at
+    r.at = 0
+    let x = read_expr(mut r, scope, 0)
+    if r.out.wrong.is_some() {
+        r.out.wrong = .None
+        r.out.opaque = true
+    }
+    r.src = src
+    r.toks = toks
+    r.at = if r.out.opaque { r.toks.len() } else { at }
+    r.depth -= 10
+    x
+}
+
+// References that move
+
+/// Writes a sheet's name as a formula needs it.
+pub fn quote_sheet(name: str) -> str {
+    let ok = !name.is_empty() && !std.text.is_ascii_digit(name.byte(0)) && parse_area(name).is_none()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c >= 128) { ok = false }
+    }
+    let up = std.text.ascii_upper_str(name)
+    if ok && up != "TRUE" && up != "FALSE" && up != "R" && up != "C" { name.clone() } else { "'${name.replace("'", "''")}'" }
+}
+
+priv fn corner_text(k: Corner) -> str {
+    let s = ""
+    if k.col >= 0 {
+        if k.col_fixed { s.push("$$") }
+        s.push(col_name(k.col.to_u32()))
+    }
+    if k.row >= 0 {
+        if k.row_fixed { s.push("$$") }
+        s.push("${k.row + 1}")
+    }
+    s
+}
+
+/// Copies a formula, with each reference as `change` makes it. `None` stands for cells that are gone.
+priv fn map_refs(src: str, change: (str, Corner, Corner) -> Option<(Corner, Corner)>) -> str {
+    let out = ""
+    let done: u64 = 0
+    for t in tokens(src) {
+        if !(t.kind is .Ref) { continue }
+        let .Some(a) = scan_corner(src, t.cells) else { continue }
+        let two = a.next < t.to
+        let b = if two { scan_corner(src, a.next + 1) ?? a } else { a }
+        out.push(src[done..t.cells])
+        done = t.to
+        match change(sheet_of_ref(src, t), a, b) {
+            .Some((x, y)) => {
+                out.push(corner_text(x))
+                if two { out.push(":${corner_text(y)}") }
+            }
+            .None => out.push("#REF!")
+        }
+    }
+    out.push(src[done..])
+    out
+}
+
+/// The formula as it reads in a cell this many rows and columns further.
+pub fn shift_formula(src: str, dr: i64, dc: i64) -> str {
+    if dr == 0 && dc == 0 { return src.clone() }
+    map_refs(src, { sheet, a, b =>
+        let x = move_corner(a, dr, dc)
+        let y = move_corner(b, dr, dc)
+        if x is .Some(p) && y is .Some(q) { Option.Some((p, q)) } else { .None }
+    })
+}
+
+priv fn move_corner(k: Corner, dr: i64, dc: i64) -> Option<Corner> {
+    let n = k
+    if k.row >= 0 && !k.row_fixed { n.row += dr }
+    if k.col >= 0 && !k.col_fixed { n.col += dc }
+    if (k.row >= 0 && (n.row < 0 || n.row >= MAX_ROWS.to_i64())) || (k.col >= 0 && (n.col < 0 || n.col >= MAX_COLS.to_i64())) { return .None }
+    .Some(n)
+}
+
+/// Rows or columns that came or went: `count` new ones before `at`, or -`count` ones gone from `at` on.
+@derive(Copy, Eq, Show)
+pub struct Splice { pub rows: bool, pub at: u32, pub count: i64 }
+
+/// Where a span of rows or columns goes. `None` if all of it is gone.
+pub fn Splice.span(s: Splice, from: u32, to: u32) -> Option<(u32, u32)> {
+    let limit = (if s.rows { MAX_ROWS } else { MAX_COLS }).to_i64()
+    let a = from.to_i64()
+    let b = to.to_i64()
+    let at = s.at.to_i64()
+    // All rows stay all rows.
+    if a == 0 && b == limit - 1 { return .Some((from, to)) }
+    if s.count >= 0 {
+        if a >= at { a += s.count }
+        if b >= at { b += s.count }
+        if a >= limit { return .None }
+        return .Some((a.to_u32(), std.num.min(b, limit - 1).to_u32()))
+    }
+    let gone = 0 - s.count
+    let end = at + gone
+    if a >= at && b < end { return .None }
+    let x = if a >= end { a - gone } else if a >= at { at } else { a }
+    let y = if b >= end { b - gone } else if b >= at { at - 1 } else { b }
+    .Some((x.to_u32(), y.to_u32()))
+}
+
+pub fn Splice.area(s: Splice, a: Area) -> Option<Area> {
+    if s.rows {
+        let .Some((x, y)) = s.span(a.r0, a.r1) else { return .None }
+        return .Some(Area { r0: x, r1: y, ..a })
+    }
+    let .Some((x, y)) = s.span(a.c0, a.c1) else { return .None }
+    .Some(Area { c0: x, c1: y, ..a })
+}
+
+/// The formula after a splice of the sheet `target`. `home` is the sheet that the formula is on.
+pub fn splice_formula(src: str, home: str, target: str, s: Splice) -> str {
+    map_refs(src, { sheet, a, b =>
+        let on: str = if sheet.is_empty() { home } else { sheet }
+        if !std.text.eq_ignore_ascii_case(on, target) { return .Some((a, b)) }
+        let x = a
+        let y = b
+        if s.rows {
+            if a.row < 0 { return .Some((a, b)) }
+            let .Some((p, q)) = s.span(std.num.min(a.row, b.row).to_u32(), std.num.max(a.row, b.row).to_u32()) else { return .None }
+            x.row = p.to_i64()
+            y.row = q.to_i64()
+        } else {
+            if a.col < 0 { return .Some((a, b)) }
+            let .Some((p, q)) = s.span(std.num.min(a.col, b.col).to_u32(), std.num.max(a.col, b.col).to_u32()) else { return .None }
+            x.col = p.to_i64()
+            y.col = q.to_i64()
+        }
+        Option.Some((x, y))
+    })
+}
+
+/// The formula after the cells `area` of the sheet `from` moved to the sheet `to`.
+pub fn move_formula(src: str, home: str, from: str, area: Area, to: str, dr: i64, dc: i64) -> str {
+    let out = ""
+    let done: u64 = 0
+    for t in tokens(src) {
+        if !(t.kind is .Ref) { continue }
+        let sheet = sheet_of_ref(src, t)
+        let on: str = if sheet.is_empty() { home.clone() } else { sheet.clone() }
+        if !std.text.eq_ignore_ascii_case(on, from) { continue }
+        let .Some(a) = scan_corner(src, t.cells) else { continue }
+        let two = a.next < t.to
+        let z = if two { scan_corner(src, a.next + 1) ?? a } else { a }
+        if a.row < 0 || a.col < 0 { continue }
+        let cells = area_of(a, z)
+        if !area.has(cells.r0, cells.c0) || !area.has(cells.r1, cells.c1) { continue }
+        out.push(src[done..t.from])
+        done = t.to
+        if !sheet.is_empty() || !std.text.eq_ignore_ascii_case(home, to) { out.push("${quote_sheet(to)}!") }
+        out.push(corner_text(Corner { row: a.row + dr, col: a.col + dc, ..a }))
+        if two { out.push(":${corner_text(Corner { row: z.row + dr, col: z.col + dc, ..z })}") }
+    }
+    out.push(src[done..])
+    out
+}
+
+/// The formula after a sheet got a new name, or went away.
+pub fn rename_in_formula(src: str, old: str, new: Option<str>) -> str {
+    let out = ""
+    let done: u64 = 0
+    for t in tokens(src) {
+        if t.cells == t.from || !std.text.eq_ignore_ascii_case(sheet_of_ref(src, t), old) { continue }
+        out.push(src[done..t.from])
+        match new {
+            .Some(n) => {
+                out.push(quote_sheet(n))
+                out.push("!")
+                done = t.cells
+            }
+            .None => {
+                out.push("#REF!")
+                done = t.to
+            }
+        }
+    }
+    out.push(src[done..])
+    out
+}
+
+/// The formula with the names of functions in capitals, as Excel writes them.
+pub fn tidy_formula(src: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let toks = tokens(src)
+    for i in 0..toks.len() {
+        let t = toks[i]
+        let call = i + 1 < toks.len() && toks[i + 1].kind is .Open
+        let text = cut(src, t.from, t.to)
+        let up = text.clone()
+        if t.kind is .Name {
+            if call { up = std.text.ascii_upper_str(bare_function(text)) }
+            if std.text.eq_ignore_ascii_case(text, "true") || std.text.eq_ignore_ascii_case(text, "false") { up = std.text.ascii_upper_str(text) }
+        } else if t.kind is .Ref {
+            up = "${cut(src, t.from, t.cells)}${std.text.ascii_upper_str(cut(src, t.cells, t.to))}"
+        }
+        out.push(src[done..t.from])
+        out.push(up)
+        done = t.to
+    }
+    out.push(src[done..])
+    // A person may leave out the last brackets.
+    let open: i64 = 0
+    for t in toks { if t.kind is .Open { open += 1 } else if t.kind is .Close { open -= 1 } }
+    while open > 0 {
+        out.push(")")
+        open -= 1
+    }
+    out
+}
+
+/// The formula as files write it: with prefixes before the names of newer functions.
+pub fn file_formula(src: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let toks = tokens(src)
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if !(t.kind is .Name) || i + 1 >= toks.len() || !(toks[i + 1].kind is .Open) { continue }
+        let name = cut(src, t.from, t.to)
+        let .Some(at) = find_function(name) else { continue }
+        if !FUNCTIONS[at].late { continue }
+        out.push(src[done..t.from])
+        out.push(if FUNCTIONS[at].id is .Sort | .Filter { "_xlfn._xlws." } else { "_xlfn." })
+        out.push(name)
+        done = t.to
+    }
+    out.push(src[done..])
+    out
+}
+
+/// The formula as people read it: without those prefixes.
+pub fn shown_formula(src: str) -> str {
+    if !src.contains("_xl") { return src.clone() }
+    src.replace("_xlfn._xlws.", "").replace("_xlfn.", "").replace("_xlpm.", "")
+}

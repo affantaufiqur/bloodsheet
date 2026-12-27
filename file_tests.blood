@@ -1,0 +1,57 @@
+namespace bloodsheet
+
+fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+fn csv(s: str) -> Book needs { std.tasks.Tasks } { read_csv(bytes_of(s), "data", false, false) }
+
+fn back(b: Book) -> str needs { std.tasks.Tasks } { (try b.write_csv(0).to_str()).ok() ?? "?" }
+
+test "a CSV file stays the same" {
+    provide { std.tasks.PoolTasks } {
+        for s in ["a,b\n1,2\n", "a;b\r\n1,5;2\r\n", "\"x\",\"y\"\n\"1\",\"a \"\"q\"\"\"", "a,b\n\n1\n,,\n", "", "one", "007,1.50,+123,1e5,.5,5%,$$1,\"1,200.50\",2024-01-31,true,TRUE,=x\n", "a\tb\n"] {
+            assert back(csv(s)) == s
+        }
+    }
+}
+
+test "reads fields of a CSV file" {
+    provide { std.tasks.PoolTasks } {
+        let b = csv("id,zip,price,share,day,time,big,us\n1,00123,1.50,5%,2024-01-31,14:30,12345678901234567,3/4/2024\n2,00456,\"1,200.00\",12.5%,2024-02-01,9:05,1,12/31/2024\n")
+        let s = b.sheets[0]
+        assert s.value(1, 0) is .Num(_) && s.value(1, 1) is .Text(_) && s.value(1, 2) is .Num(_) && s.value(1, 3) is .Num(_) && s.value(1, 4) is .Num(_) && s.value(1, 5) is .Num(_) && s.value(1, 6) is .Text(_) && s.value(1, 7) is .Text(_)
+        assert b.shown_at(0, 1, 2) == "1.50" && b.shown_at(0, 2, 2) == "1,200.00" && b.shown_at(0, 1, 4) == "2024-01-31" && b.shown_at(0, 2, 3) == "12.5%"
+    }
+}
+
+test "an edit changes one row of a CSV file" {
+    provide { std.tasks.PoolTasks } {
+        let b = csv("id,name\r\n1,\"a\"\r\n2,\"b\"\r\n")
+        let _ = b.enter(0, [Entry { r: 2, c: 1, text: "x,y" }], "Type")
+        assert back(b) == "id,name\r\n1,\"a\"\r\n2,\"x,y\"\r\n"
+        let _ = b.enter(0, [Entry { r: 0, c: 2, text: "sum" }, Entry { r: 1, c: 2, text: "=A2*2" }], "Type")
+        assert back(b) == "id,name,sum\r\n1,a,2\r\n2,\"x,y\",\r\n"
+        b.delete_cols(0, 1, 1)
+        assert back(b) == "id,sum\r\n1,2\r\n2,\r\n"
+        let _ = b.enter(0, [Entry { r: 3, c: 0, text: "2024-05-06" }, Entry { r: 3, c: 1, text: "1/2" }], "Type")
+        assert back(b).ends_with("2024-05-06,1/2\r\n") || back(b).ends_with("2024-05-06,2023-01-02\r\n") || back(b).contains("2024-05-06")
+    }
+}
+
+test "packs and unpacks" {
+    let p = Package {}
+    p.put("a/b.xml", "<a>hello hello hello hello</a>")
+    p.put("c.xml", "")
+    let q = read_package(p.write().into_vec()) ?? Package {}
+    assert q.parts.len() == 2
+    assert (q.text("a/b.xml") ?? "none") == "<a>hello hello hello hello</a>"
+    assert q.text("A/b.xml") is .Some("<a>hello hello hello hello</a>") && q.text("c.xml") is .Some("") && q.text("d") is .None
+    assert read_package(bytes_of("not a zip file at all, really not")) is .None
+}
+
+test "reads XML" {
+    let s = "<?xml version=\"1.0\"?><x:a k='1 > 0' r=\"B2\"><!-- <b> --><b/>t&amp;&#65;&#x42;<c>1</c></x:a>"
+    let x = Xml {}
+    assert x.next(s) && x.opens(s, "a") && x.attr(s, "k") is .Some("1 > 0") && x.attr(s, "r") is .Some("B2") && x.attr(s, "z") is .None
+    assert x.next(s) && x.empty && x.next(s) && unescape(s, x.from, x.to) == "t&AB" && x.next(s) && x.inner(s) == "1" && x.next(s) && x.closes(s, "a") && !x.next(s)
+    assert to_excel("a<b_x000D_\u{1}") == "a&lt;b_x005F_x000D__x0001_" && from_excel("a_x005F_x000D_b_x000D__x0001_") == "a_x000D_b\u{1}"
+}

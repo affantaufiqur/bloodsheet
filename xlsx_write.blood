@@ -1,0 +1,978 @@
+/// Writes XLSX files. What Bloodsheet does not know in a file it leaves as it is.
+namespace bloodsheet
+
+priv const MAIN_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+priv const REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+priv const TYPE_BASE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+
+/// The parts of a new workbook, without its sheets.
+priv fn new_package() -> Package {
+    let p = Package {}
+    p.put("[Content_Types].xml", "${HEAD}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"${TYPE_BASE}.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"${TYPE_BASE}.styles+xml\"/></Types>")
+    p.put("_rels/.rels", "${HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"${REL_NS}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")
+    p.put("xl/workbook.xml", "${HEAD}<workbook xmlns=\"${MAIN_NS}\" xmlns:r=\"${REL_NS}\"><bookViews><workbookView/></bookViews><sheets></sheets></workbook>")
+    p.put("xl/_rels/workbook.xml.rels", "${HEAD}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"${REL_NS}/styles\" Target=\"styles.xml\"/></Relationships>")
+    p.put("xl/styles.xml", "${HEAD}<styleSheet xmlns=\"${MAIN_NS}\"><fonts count=\"1\"><font><sz val=\"11\"/><color rgb=\"FF000000\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>")
+    p
+}
+
+// Pieces of XML
+
+/// Where an element is, from its first bracket to its last. `inner` is what it holds.
+@derive(Copy)
+priv struct Place { from: u64, to: u64, inner_from: u64, inner_to: u64 }
+
+/// The first element with this name from `at` on.
+priv fn find_element(s: str, name: str, at: u64) -> Option<Place> {
+    let x = Xml { at }
+    while x.next(s) {
+        if !x.opens(s, name) { continue }
+        let from = x.from
+        let inner = x.to
+        if x.empty { return .Some(Place { from, to: x.to, inner_from: inner, inner_to: inner }) }
+        x.skip(s)
+        return .Some(Place { from, to: x.to, inner_from: inner, inner_to: x.from })
+    }
+    .None
+}
+
+/// The elements directly inside of another.
+priv fn children(s: str, p: Place) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let x = Xml { at: p.inner_from }
+    while x.at < p.inner_to && x.next(s) {
+        if !(x.kind is .Open) { continue }
+        let from = x.from
+        let inner = x.to
+        if x.empty { out.push(Place { from, to: x.to, inner_from: inner, inner_to: inner }) } else {
+            x.skip(s)
+            out.push(Place { from, to: x.to, inner_from: inner, inner_to: x.from })
+        }
+    }
+    out
+}
+
+priv fn element_name(s: str, p: Place) -> str {
+    let x = Xml { at: p.from }
+    let _ = x.next(s)
+    cut(s, x.name_from, x.name_to)
+}
+
+/// The tag that opens an element, with an attribute set, or taken away if `v` is "".
+priv fn with_attr(tag: str, name: str, v: str) -> str {
+    let x = Xml {}
+    let _ = x.next(tag)
+    if x.attr_span(tag, name) is .Some(p) {
+        if !v.is_empty() { return "${tag[0..p.0]}${escape(v)}${tag[p.1..]}" }
+        let from = p.0
+        while from > 0 && tag.byte(from - 1) != '=' { from -= 1 }
+        while from > 0 && tag.byte(from - 1) > 32 { from -= 1 }
+        return "${tag[0..from].trim_end()}${tag[p.1 + 1..]}"
+    }
+    if v.is_empty() { return tag.clone() }
+    "${tag[0..x.name_to]} ${name}=\"${escape(v)}\"${tag[x.name_to..]}"
+}
+
+/// Puts a text in the place of a part of another. The places in a damaged file may be wrong.
+priv fn splice_text(s: str, from: u64, to: u64, by: str) -> str {
+    let a = std.text.floor_char_boundary(s, std.num.min(from, s.len()))
+    let z = std.text.floor_char_boundary(s, std.num.min(std.num.max(to, from), s.len()))
+    "${s[0..a]}${by}${s[z..]}"
+}
+
+/// The prefix that a part writes before its names, such as `x:`.
+priv fn prefix_of(s: str) -> str {
+    let x = Xml {}
+    while x.next(s) { if x.kind is .Open { return cut(s, x.from + 1, x.name_from) } }
+    ""
+}
+
+// Looks
+
+priv fn texts_of(s: str, p: Option<Place>) -> Vec<str> {
+    let out: Vec<str> = []
+    if p is .Some(x) { for c in children(s, x) { out.push(cut(s, c.from, c.to)) } }
+    out
+}
+
+/// The place of a text in a list, where it goes if it is new.
+priv fn place_in(mut list: Vec<str>, t: str) -> u64 {
+    for i in 0..list.len() { if list[i] == t { return i } }
+    list.push(t.clone())
+    list.len() - 1
+}
+
+priv fn hex_color(c: u32) -> str {
+    let out = ""
+    for i in 0..8 {
+        let d = ((c >> (28 - i.to_u32() * 4)) & 15).to_u64()
+        out.push("0123456789ABCDEF"[d..d + 1])
+    }
+    out
+}
+
+/// A font like `old`, with what is different between two looks.
+priv fn font_like(old: str, a: Style, z: Style, usual: u32, q: str) -> str {
+    let place = find_element(old, "font", 0) ?? Place { from: 0, to: 0, inner_from: 0, inner_to: 0 }
+    let kept: Vec<(str, str)> = []
+    for c in children(old, place) { kept.push((element_name(old, c), cut(old, c.from, c.to))) }
+    let out = "<${q}font>"
+    for name in ["b", "i", "strike", "condense", "extend", "outline", "shadow", "u", "vertAlign", "sz", "color", "name", "family", "charset", "scheme"] {
+        let had = ""
+        for k in kept { if k.0 == name { had = k.1.clone() } }
+        let new: Option<str> = .None
+        if name == "b" && a.bold != z.bold { new = .Some(if z.bold { "<${q}b/>" } else { "" }) }
+        if name == "i" && a.italic != z.italic { new = .Some(if z.italic { "<${q}i/>" } else { "" }) }
+        if name == "u" && a.underline != z.underline { new = .Some(if z.underline { "<${q}u/>" } else { "" }) }
+        if name == "strike" && a.strike != z.strike { new = .Some(if z.strike { "<${q}strike/>" } else { "" }) }
+        if name == "sz" && a.size != z.size { new = .Some("<${q}sz val=\"${plain((if z.size == 0 { usual } else { z.size }).to_f64() / 2.0)}\"/>") }
+        if name == "color" && a.color != z.color { new = .Some(if z.color == 0 { "" } else { "<${q}color rgb=\"${hex_color(z.color)}\"/>" }) }
+        out.push(if new is .Some(n) { n } else { had })
+    }
+    out.push("</${q}font>")
+    out
+}
+
+priv fn border_like(old: str, a: u8, z: u8, q: str) -> str {
+    let place = find_element(old, "border", 0) ?? Place { from: 0, to: 0, inner_from: 0, inner_to: 0 }
+    let kept: Vec<(str, str)> = []
+    for c in children(old, place) { kept.push((element_name(old, c), cut(old, c.from, c.to))) }
+    let out = "<${q}border>"
+    let bit: u8 = 1
+    for name in ["left", "right", "top", "bottom"] {
+        let had = "<${q}${name}/>"
+        for k in kept { if k.0 == name { had = k.1.clone() } }
+        if (a & bit) != (z & bit) { had = if z & bit != 0 { "<${q}${name} style=\"thin\"><${q}color auto=\"1\"/></${q}${name}>" } else { "<${q}${name}/>" } }
+        out.push(had)
+        bit = bit * 2
+    }
+    out.push("<${q}diagonal/></${q}border>")
+    out
+}
+
+/// styles.xml with the looks that are new, and the place in it of each look of the book.
+priv fn write_styles(b: Book, s: str) -> (str, Vec<u64>) {
+    let q = prefix_of(s)
+    let map: Vec<u64> = []
+    let fonts_at = find_element(s, "fonts", 0)
+    let fills_at = find_element(s, "fills", 0)
+    let borders_at = find_element(s, "borders", 0)
+    let formats_at = find_element(s, "numFmts", 0)
+    let xfs_at = find_element(s, "cellXfs", 0)
+    let fonts = texts_of(s, fonts_at)
+    let fills = texts_of(s, fills_at)
+    let borders = texts_of(s, borders_at)
+    let xfs = texts_of(s, xfs_at)
+    let formats: Vec<(u64, str)> = []
+    for t in texts_of(s, formats_at) {
+        let x = Xml {}
+        let _ = x.next(t)
+        formats.push((x.count(t, "numFmtId"), x.attr(t, "formatCode") ?? ""))
+    }
+    let had = xfs.len()
+    let (f0, l0, b0, n0) = (fonts.len(), fills.len(), borders.len(), formats.len())
+    if fonts.is_empty() || xfs.is_empty() || xfs_at is .None { return (s.clone(), []) }
+    let same = b.file_styles.to_u64()
+    for i in 0..b.styles.len() {
+        if i < same {
+            map.push(i)
+            continue
+        }
+        let z = b.styles[i]
+        let a = if z.base.to_u64() < same { b.styles[z.base.to_u64()] } else { b.styles[0] }
+        let base = std.num.min(z.base.to_u64(), had - 1)
+        let old = xfs[base].clone()
+        let x = Xml {}
+        let _ = x.next(old)
+        let tag = cut(old, x.from, x.to)
+        let rest = cut(old, x.to, old.len())
+        if a.bold != z.bold || a.italic != z.italic || a.underline != z.underline || a.strike != z.strike || a.size != z.size || a.color != z.color {
+            let at = std.num.min(x.count(old, "fontId"), fonts.len() - 1)
+            let new = font_like(fonts[at], a, z, b.font_size, q)
+            tag = with_attr(with_attr(tag, "fontId", "${place_in(mut fonts, new)}"), "applyFont", "1")
+        }
+        if a.fill != z.fill {
+            let new: str = if z.fill == 0 { "<${q}fill><${q}patternFill patternType=\"none\"/></${q}fill>" } else { "<${q}fill><${q}patternFill patternType=\"solid\"><${q}fgColor rgb=\"${hex_color(z.fill)}\"/><${q}bgColor indexed=\"64\"/></${q}patternFill></${q}fill>" }
+            tag = with_attr(with_attr(tag, "fillId", "${if z.fill == 0 { 0 } else { place_in(mut fills, new) }}"), "applyFill", "1")
+        }
+        if a.lines != z.lines {
+            let at = x.count(old, "borderId")
+            let new = border_like(if at < borders.len() { borders[at] } else { "" }, a.lines, z.lines, q)
+            tag = with_attr(with_attr(tag, "borderId", "${place_in(mut borders, new)}"), "applyBorder", "1")
+        }
+        if a.format != z.format {
+            let code = b.formats[z.format.to_u64()].code.clone()
+            tag = with_attr(with_attr(tag, "numFmtId", "${format_number(mut formats, code)}"), "applyNumberFormat", "1")
+        }
+        if a.align != z.align || a.valign != z.valign || a.wrap != z.wrap {
+            let al = "<${q}alignment/>"
+            if find_element(old, "alignment", 0) is .Some(p) {
+                al = cut(old, p.from, p.inner_from)
+                rest = "${old[x.to..p.from]}${old[p.to..]}"
+            }
+            if a.align != z.align { al = with_attr(al, "horizontal", match z.align { 1 => "left", 2 => "center", 3 => "right", _ => "" }) }
+            if a.valign != z.valign { al = with_attr(al, "vertical", match z.valign { 1 => "center", 2 => "top", _ => "" }) }
+            if a.wrap != z.wrap { al = with_attr(al, "wrapText", if z.wrap { "1" } else { "" }) }
+            tag = with_attr(tag, "applyAlignment", "1")
+            if x.empty {
+                tag = "${tag[0..tag.len() - 2].trim_end()}>"
+                rest = "</${q}xf>"
+            }
+            rest = "${al}${rest}"
+        }
+        map.push(place_in(mut xfs, "${tag}${rest}"))
+    }
+    let out = s.clone()
+    // From the last part to the first, so that places before a change stay right.
+    let list: Vec<(str, Place, str)> = []
+    if xfs.len() > had && xfs_at is .Some(p) { list.push(("cellXfs", p, joined(xfs))) }
+    if borders.len() > b0 && borders_at is .Some(p) { list.push(("borders", p, joined(borders))) }
+    if fills.len() > l0 && fills_at is .Some(p) { list.push(("fills", p, joined(fills))) }
+    if fonts.len() > f0 && fonts_at is .Some(p) { list.push(("fonts", p, joined(fonts))) }
+    if formats.len() > n0 {
+        let t = ""
+        for f in formats { t.push("<${q}numFmt numFmtId=\"${f.0}\" formatCode=\"${escape(f.1)}\"/>") }
+        let at = if formats_at is .Some(p) { p } else if fonts_at is .Some(p) { Place { from: p.from, to: p.from, inner_from: p.from, inner_to: p.from } } else { Place { from: 0, to: 0, inner_from: 0, inner_to: 0 } }
+        list.push(("numFmts", at, t))
+    }
+    let counts = [xfs.len(), borders.len(), fills.len(), fonts.len(), formats.len()]
+    list.sort_by { m, n => n.1.from.cmp(m.1.from) }
+    for l in list {
+        let n = match l.0 { "cellXfs" => counts[0], "borders" => counts[1], "fills" => counts[2], "fonts" => counts[3], _ => counts[4] }
+        out = splice_text(out, l.1.from, l.1.to, "<${q}${l.0} count=\"${n}\">${l.2}</${q}${l.0}>")
+    }
+    (out, map)
+}
+
+priv fn joined(list: Vec<str>) -> str { std.text.join(list, "") }
+
+/// The number of a format: one that every reader knows, or one of the file's own from 164 on.
+priv fn format_number(mut formats: Vec<(u64, str)>, code: str) -> u64 {
+    if code.is_empty() { return 0 }
+    for id in BUILTIN_IDS { if builtin_format(id) == code { return id.to_u64() } }
+    let next: u64 = 164
+    for f in formats {
+        if f.1 == code { return f.0 }
+        next = std.num.max(next, f.0 + 1)
+    }
+    formats.push((next, code.clone()))
+    next
+}
+
+// Strings
+
+priv struct Strings { places: Map<str, u64>, new: Vec<str>, had: u64 }
+
+priv fn Strings.at(mut t: Strings, s: str) -> u64 {
+    if t.places.lookup(s) is .Some(i) { return i }
+    let i = t.had + t.new.len()
+    t.places.put(s.clone(), i)
+    t.new.push(s.clone())
+    i
+}
+
+priv fn text_element(s: str, q: str) -> str {
+    let keep = !s.is_empty() && (s.byte(0) <= 32 || s.byte(s.len() - 1) <= 32 || s.contains("\n") || s.contains("  "))
+    "<${q}t${if keep { " xml:space=\"preserve\"" } else { "" }}>${to_excel(s)}</${q}t>"
+}
+
+// Sheets
+
+/// Whether a formula has to go to the file as an array: Excel would take one cell of a range otherwise.
+priv fn is_array(p: Parsed) -> bool {
+    if p.opaque { return false }
+    for n in p.nodes {
+        match n {
+            .Bin { a, b, .. } => if is_block(p, a) || is_block(p, b) { return true }
+            .Neg(x) | .Percent(x) => if is_block(p, x) { return true }
+            .Call { f, args } => {
+                let info = FUNCTIONS[f.to_u64()]
+                if info.single || info.id is .If { for a in args { if is_block(p, a) { return true } } }
+                if info.id is .Filter | .Sort | .Sortby | .Unique | .Sequence | .Transpose | .Textsplit | .Take | .Drop | .Hstack | .Vstack | .Choosecols { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn is_block(p: Parsed, at: u32) -> bool {
+    match p.nodes[at.to_u64()] { .Cells { area, .. } => !area.is_cell(), .Grid { rows, cols, .. } => rows * cols > 1, .Filled { .. } => true, _ => false }
+}
+
+priv fn push_cell(mut out: std.bytes.Bytes, b: Book, s: Sheet, x: Cell, r: u64, c: u64, map: Vec<u64>, mut t: Strings, q: str, dynamic: bool) {
+    if x.v is .Empty && x.f == 0 && x.s == 0 { return }
+    out.push_str("<")
+    out.push_str(q)
+    out.push_str("c r=\"")
+    out.push_str(cell_name(r.to_u32(), c.to_u32()))
+    out.push_str("\"")
+    if x.s != 0 {
+        out.push_str(" s=\"")
+        out.push_u64(map[x.s.to_u64()])
+        out.push_str("\"")
+    }
+    let formula = ""
+    let array = false
+    let is_formula = x.f != 0 && x.f & FILLED == 0
+    if is_formula {
+        let f = s.forms[x.f.to_u64() - 1]
+        let body = to_excel(file_formula(f.src))
+        array = f.multi && (f.rows > 1 || f.cols > 1 || is_array(f.p))
+        formula = if array { "<${q}f t=\"array\" ref=\"${Area { r0: f.row, c0: f.col, r1: f.row + f.rows - 1, c1: f.col + f.cols - 1 }.name()}\">${body}</${q}f>" } else { "<${q}f>${body}</${q}f>" }
+    }
+    let kind: str = ""
+    match x.v { .Text(_) => kind = if x.f != 0 { " t=\"str\"" } else { " t=\"s\"" }, .Bool(_) => kind = " t=\"b\"", .Bad(_) => kind = " t=\"e\"", _ => {} }
+    out.push_str(kind)
+    if array && dynamic { out.push_str(" cm=\"1\"") }
+    if x.v is .Empty && !is_formula {
+        out.push_str("/>")
+        return
+    }
+    out.push_str(">")
+    out.push_str(formula)
+    if !(x.v is .Empty) {
+        out.push_str("<")
+        out.push_str(q)
+        out.push_str("v>")
+        match x.v {
+            .Num(n) => out.push_str(exact(n))
+            .Text(y) => if x.f != 0 { out.push_str(to_excel(y)) } else { out.push_u64(t.at(y)) }
+            .Bool(y) => out.push_str(if y { "1" } else { "0" })
+            // Excel does not know these two in a file.
+            .Bad(e) => out.push_str(match e { .Circular => "#REF!", .Spill => "#VALUE!", _ => e.text() })
+            .Empty => {}
+        }
+        out.push_str("</")
+        out.push_str(q)
+        out.push_str("v>")
+    }
+    out.push_str("</")
+    out.push_str(q)
+    out.push_str("c>")
+}
+
+priv fn push_row_start(mut out: std.bytes.Bytes, r: u64, row: RowLook, hidden: bool, map: Vec<u64>, q: str) {
+    out.push_str("<")
+    out.push_str(q)
+    out.push_str("row r=\"")
+    out.push_u64(r + 1)
+    out.push_str("\"")
+    if row.s != 0 { out.push_str(" s=\"${map[row.s.to_u64()]}\" customFormat=\"1\"") }
+    if row.h > 0.0 { out.push_str(" ht=\"${plain(std.f64.round(row.h.to_f64() * 7500.0) / 10000.0)}\" customHeight=\"1\"") }
+    if hidden { out.push_str(" hidden=\"1\"") }
+    if row.level > 0 { out.push_str(" outlineLevel=\"${row.level}\"") }
+}
+
+priv fn push_rows(mut out: std.bytes.Bytes, b: Book, s: Sheet, map: Vec<u64>, mut t: Strings, q: str, dynamic: bool) {
+    out.push_str("<${q}sheetData>")
+    s.each_row(0, s.rows.len()) { r, cells =>
+        let row = s.row_look(r)
+        let hidden = s.hides(r)
+        let any = false
+        let plain_ = row.h == 0.0 && !hidden && row.s == 0 && row.level == 0
+        // The row starts with its first cell.
+        s.scan_row(cells, 0, MAX_COLS.to_u64(), true) { c, x =>
+            if !any {
+                any = true
+                push_row_start(mut out, r, row, hidden, map, q)
+                out.push_str(">")
+            }
+            push_cell(mut out, b, s, x, r, c, map, mut t, q, dynamic)
+            true
+        }
+        if any {
+            out.push_str("</")
+            out.push_str(q)
+            out.push_str("row>")
+        } else if !plain_ {
+            push_row_start(mut out, r, row, hidden, map, q)
+            out.push_str("/>")
+        }
+        true
+    }
+    out.push_str("</${q}sheetData>")
+}
+
+priv fn cols_xml(s: Sheet, map: Vec<u64>, q: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.cols.len() {
+        let c = s.cols[i]
+        let j = i + 1
+        while j < s.cols.len() && s.cols[j].w == c.w && s.cols[j].hidden == c.hidden && s.cols[j].level == c.level && s.cols[j].s == c.s { j += 1 }
+        if c.w > 0.0 || c.hidden || c.level > 0 || c.s != 0 {
+            let w = (if c.w > 0.0 { c.w } else { s.col_w }).to_f64()
+            out.push("<${q}col min=\"${i + 1}\" max=\"${j}\" width=\"${plain(std.f64.round(w / 7.0 * 256.0) / 256.0)}\"")
+            if c.s != 0 { out.push(" style=\"${map[c.s.to_u64()]}\"") }
+            if c.hidden { out.push(" hidden=\"1\"") }
+            if c.w > 0.0 { out.push(" customWidth=\"1\"") }
+            if c.level > 0 { out.push(" outlineLevel=\"${c.level}\"") }
+            out.push("/>")
+        }
+        i = j
+    }
+    if out.is_empty() { out } else { "<${q}cols>${out}</${q}cols>" }
+}
+
+priv fn pane_xml(s: Sheet, q: str) -> str {
+    if s.freeze_rows == 0 && s.freeze_cols == 0 { return "" }
+    let at: str = if s.freeze_rows > 0 && s.freeze_cols > 0 { "bottomRight" } else if s.freeze_rows > 0 { "bottomLeft" } else { "topRight" }
+    let out = "<${q}pane"
+    if s.freeze_cols > 0 { out.push(" xSplit=\"${s.freeze_cols}\"") }
+    if s.freeze_rows > 0 { out.push(" ySplit=\"${s.freeze_rows}\"") }
+    out.push(" topLeftCell=\"${cell_name(s.freeze_rows, s.freeze_cols)}\" activePane=\"${at}\" state=\"frozen\"/><${q}selection pane=\"${at}\"/>")
+    out
+}
+
+priv fn merges_xml(s: Sheet, q: str) -> str {
+    if s.merges.is_empty() { return "" }
+    let out = "<${q}mergeCells count=\"${s.merges.len()}\">"
+    for m in s.merges { out.push("<${q}mergeCell ref=\"${m.name()}\"/>") }
+    out.push("</${q}mergeCells>")
+    out
+}
+
+/// The elements of a sheet in the order that the format wants.
+priv const ORDER: [str; 38] = [
+    "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection", "protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews"
+    "mergeCells", "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags"
+    "drawing", "legacyDrawing", "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"
+]
+
+priv fn rank_of(name: str) -> u64 {
+    for i in 0..ORDER.len() { if ORDER[i] == name { return i } }
+    // `drawingHF` and the like come with the drawings, other new ones at the end.
+    if name == "AlternateContent" { 34 } else { 37 }
+}
+
+/// What happened to the sheets since the file was read, for parts that Bloodsheet only keeps.
+priv struct Moves { sheets: Vec<(str, str, Vec<Splice>)>, gone: Vec<str>, any: bool }
+
+priv fn Moves.formula(m: Moves, src: str, home: str) -> str {
+    if !m.any { return src.clone() }
+    let out = src.clone()
+    for s in m.sheets { for p in s.2 { out = splice_formula(out, home, s.0, p) } }
+    for g in m.gone { out = rename_in_formula(out, g, .None) }
+    // Two sheets may have swapped their names, so new names go in by way of others.
+    for i in 0..m.sheets.len() { if m.sheets[i].0 != m.sheets[i].1 { out = rename_in_formula(out, m.sheets[i].0, .Some("bloodsheet_${i}_")) } }
+    for i in 0..m.sheets.len() { if m.sheets[i].0 != m.sheets[i].1 { out = rename_in_formula(out, "bloodsheet_${i}_", .Some(m.sheets[i].1.clone())) } }
+    out
+}
+
+/// A list of areas after splices. "" if none is left.
+priv fn moved_refs(refs: str, by: Vec<Splice>) -> str {
+    let out: Vec<str> = []
+    for t in refs.split(" ") {
+        let .Some(a) = parse_area(t) else {
+            if !t.is_empty() { out.push(t.clone()) }
+            continue
+        }
+        let at: Option<Area> = .Some(a)
+        for s in by { if at is .Some(x) { at = s.area(x) } }
+        if at is .Some(x) { out.push(x.name()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// Moves the references in a part that Bloodsheet does not read: `ref` and `sqref`, and formulas.
+priv fn follow(s: str, home: str, by: Vec<Splice>, m: Moves) -> str {
+    if !m.any { return s.clone() }
+    let out = ""
+    let done: u64 = 0
+    let x = Xml {}
+    while x.next(s) {
+        if !(x.kind is .Open) { continue }
+        if !by.is_empty() {
+            for name in ["ref", "sqref"] {
+                let .Some((p, q)) = x.attr_span(s, name) else { continue }
+                let new = moved_refs(unescape(s, p, q), by)
+                let own = x.name_from
+                while own > x.from { own -= 1 }
+                if new.is_empty() && !x.is(s, "autoFilter") && !x.is(s, "table") {
+                    // The cells are gone, and so is what belonged to them.
+                    out.push(s[done..own])
+                    x.skip(s)
+                    done = x.at
+                    break
+                }
+                if p < done { continue }
+                out.push(s[done..p])
+                out.push(new)
+                done = q
+            }
+            if done == x.at { continue }
+        }
+        if x.empty || !(x.is(s, "f") || x.is(s, "formula") || x.is(s, "formula1") || x.is(s, "formula2") || x.is(s, "sqref")) { continue }
+        let from = x.to
+        let refs = x.is(s, "sqref")
+        let text = x.inner(s)
+        if text.is_empty() || from < done { continue }
+        let new = if refs { moved_refs(text, by) } else { m.formula(text, home) }
+        if new == text { continue }
+        out.push(s[done..from])
+        out.push(escape(new))
+        done = x.from
+    }
+    out.push(s[done..])
+    out
+}
+
+/// A sheet as its part has it, with new cells and all that Bloodsheet changes.
+priv fn write_sheet(b: Book, si: u64, old: str, map: Vec<u64>, mut t: Strings, m: Moves, dynamic: bool) -> str {
+    let s = b.sheets[si]
+    let out = std.bytes.Bytes.with_capacity(old.len() + 1024)
+    let q: str = ""
+    let kept: Vec<(u64, str)> = []
+    let head = "${HEAD}<worksheet xmlns=\"${MAIN_NS}\" xmlns:r=\"${REL_NS}\">"
+    let tail = "</worksheet>"
+    let had_view = false
+    let had_filter = false
+    if !old.is_empty() {
+        q = prefix_of(old)
+        let root_ = find_element(old, "worksheet", 0) ?? Place { from: 0, to: 0, inner_from: 0, inner_to: 0 }
+        head = cut(old, 0, root_.inner_from)
+        tail = cut(old, root_.inner_to, old.len())
+        for c in children(old, root_) {
+            let name = element_name(old, c)
+            let text = cut(old, c.from, c.to)
+            let rank_ = rank_of(name)
+            if name == "sheetData" || name == "cols" || name == "mergeCells" || name == "dimension" { continue }
+            if name == "sheetViews" && s.look_changed {
+                had_view = true
+                text = view_with_pane(text, s, q)
+            }
+            if name == "autoFilter" {
+                let .Some(a) = s.filter else { continue }
+                had_filter = true
+                let x = Xml {}
+                let _ = x.next(text)
+                let was = parse_area(x.attr(text, "ref") ?? "")
+                // Conditions of a filter count columns from its first.
+                if was is .Some(w) && w.cols() == a.cols() && !s.filter_changed { text = "${with_attr(cut(text, 0, x.to), "ref", a.name())}${text[x.to..]}" } else { text = "<${q}autoFilter ref=\"${a.name()}\"/>" }
+            } else if rank_ > 5 { text = follow(text, s.first_name, s.splices, m) }
+            kept.push((rank_, text))
+        }
+    } else { had_view = false }
+    if !had_view && (s.freeze_rows > 0 || s.freeze_cols > 0) {
+        let any = false
+        for k in kept { if k.0 == 2 { any = true } }
+        if !any { kept.push((2, "<${q}sheetViews><${q}sheetView workbookViewId=\"0\">${pane_xml(s, q)}</${q}sheetView></${q}sheetViews>")) }
+    }
+    if old.is_empty() { kept.push((3, "<${q}sheetFormatPr defaultColWidth=\"${plain(std.f64.round(s.col_w.to_f64() / 7.0 * 256.0) / 256.0)}\" defaultRowHeight=\"${plain(std.f64.round(s.row_h.to_f64() * 7500.0) / 10000.0)}\" customHeight=\"1\"/>")) }
+    if !had_filter && s.filter is .Some(a) { kept.push((10, "<${q}autoFilter ref=\"${a.name()}\"/>")) }
+    let cols = cols_xml(s, map, q)
+    if !cols.is_empty() { kept.push((4, cols)) }
+    let merges = merges_xml(s, q)
+    if !merges.is_empty() { kept.push((14, merges)) }
+    kept.push((5, ""))
+    let order: Vec<u64> = []
+    for i in 0..kept.len() { order.push(i) }
+    order.sort_by { i, j => if kept[i].0 == kept[j].0 { i.cmp(j) } else { kept[i].0.cmp(kept[j].0) } }
+    out.push_str(head)
+    for i in order { if kept[i].0 == 5 { push_rows(mut out, b, s, map, mut t, q, dynamic) } else { out.push_str(kept[i].1) } }
+    out.push_str(tail)
+    out.into_str_lossy()
+}
+
+/// The views of a sheet with its own frozen rows and columns in the first of them.
+priv fn view_with_pane(text: str, s: Sheet, q: str) -> str {
+    let .Some(v) = find_element(text, "sheetView", 0) else { return text.clone() }
+    let x = Xml { at: v.from }
+    let _ = x.next(text)
+    let tag = with_attr(cut(text, v.from, v.inner_from), "topLeftCell", "")
+    if x.empty { tag = "${tag[0..tag.len() - 2].trim_end()}>" }
+    let rest = ""
+    for c in children(text, v) {
+        let n = element_name(text, c)
+        if n != "pane" && n != "selection" { rest.push(text[c.from..c.to]) }
+    }
+    splice_text(text, v.from, v.to, "${tag}${pane_xml(s, q)}${rest}</${q}sheetView>")
+}
+
+// Tables
+
+/// A table's part after changes in its sheet. Excel wants its columns to be named as the header cells.
+priv fn write_table(b: Book, si: u64, old: str, m: Moves, mut heads: Vec<Entry>) -> Option<str> {
+    let s = b.sheets[si]
+    let x = Xml {}
+    while x.next(old) && !x.opens(old, "table") {}
+    let was = parse_area(x.attr(old, "ref") ?? "") ?? return .Some(old.clone())
+    let header = (x.attr(old, "headerRowCount") ?? "1") != "0"
+    let now: Option<Area> = .Some(was)
+    let places: Vec<Option<Area>> = []
+    for c in was.c0..was.c1 + 1 { places.push(.Some(Area.cell(was.r0, c))) }
+    for p in s.splices {
+        if now is .Some(a) { now = p.area(a) }
+        // Only columns matter here, and the header row may be the first to go.
+        if !p.rows { for i in 0..places.len() { if places[i] is .Some(a) { places[i] = p.area(a) } } }
+    }
+    let .Some(a) = now else { return .None }
+    let out = follow(old, s.first_name, s.splices, m)
+    let .Some(cols) = find_element(out, "tableColumns", 0) else { return .Some(out) }
+    let q = prefix_of(out)
+    let had = children(out, cols)
+    let list = ""
+    let next: u64 = 1
+    for h in had {
+        let y = Xml { at: h.from }
+        let _ = y.next(out)
+        next = std.num.max(next, y.count(out, "id") + 1)
+    }
+    let used: Vec<str> = []
+    for c in a.c0..a.c1 + 1 {
+        let from: Option<u64> = .None
+        for i in 0..places.len() { if places[i] is .Some(p) && p.c0 == c { from = .Some(i) } }
+        let name = if header { b.shown_at(si, a.r0, c) } else { "" }
+        let old_name = ""
+        let text = "<${q}tableColumn id=\"${next}\" name=\"\"/>"
+        if from is .Some(i) && i < had.len() {
+            text = cut(out, had[i].from, had[i].to)
+            let y = Xml {}
+            let _ = y.next(text)
+            old_name = y.attr(text, "name") ?? ""
+        } else { next += 1 }
+        if name.is_empty() { name = if old_name.is_empty() { "Column${c - a.c0 + 1}" } else { from_excel(old_name) } }
+        let base = name.clone()
+        let k: u64 = 2
+        while used.contains(std.text.lower(name)) {
+            name = "${base}${k}"
+            k += 1
+        }
+        used.push(std.text.lower(name))
+        if header && s.formula(a.r0, c) is .None {
+            let same = if s.value(a.r0, c) is .Text(t) { t == name } else { false }
+            if !same { heads.push(Entry { r: a.r0, c, text: name.clone() }) }
+        }
+        if from_excel(old_name) != name {
+            let y = Xml {}
+            let _ = y.next(text)
+            text = "${with_attr(cut(text, 0, y.to), "name", name.replace("\n", "_x000a_"))}${text[y.to..]}"
+        }
+        list.push(text)
+    }
+    .Some(splice_text(out, cols.from, cols.to, "<${q}tableColumns count=\"${a.cols()}\">${list}</${q}tableColumns>"))
+}
+
+// Drawings
+
+/// Moves the corners of pictures and charts with the cells under them.
+priv fn write_drawing(old: str, by: Vec<Splice>) -> str {
+    let out = ""
+    let done: u64 = 0
+    let x = Xml {}
+    while x.next(old) {
+        let row = x.opens(old, "row") || x.opens(old, "Row")
+        if !row && !x.opens(old, "col") && !x.opens(old, "Column") { continue }
+        let from = x.to
+        let n = std.num.parse_u64(x.inner(old).trim()) ?? continue
+        for s in by {
+            if s.rows != row { continue }
+            let at = s.at.to_u64()
+            if n < at { continue }
+            n = if s.count > 0 { n + s.count.to_u64() } else if n < at + (0 - s.count).to_u64() { at } else { n - (0 - s.count).to_u64() }
+        }
+        out.push(old[done..from])
+        out.push("${n}")
+        done = x.from
+    }
+    out.push(old[done..])
+    out
+}
+
+// The workbook
+
+priv const DYNAMIC: str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\"><metadataTypes count=\"1\"><metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/></metadataTypes><futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\"><xda:dynamicArrayProperties fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata><cellMetadata count=\"1\"><bk><rc t=\"1\" v=\"0\"/></bk></cellMetadata></metadata>"
+
+priv struct Outside { types: str, links: str, next: u64 }
+
+priv fn Outside.add(mut o: Outside, part: str, kind: str, content: str, folder: str) -> str {
+    let id = "rIdB${o.next}"
+    o.next += 1
+    let at = (try o.types.rfind("</")).ok() ?? o.types.len()
+    if !o.types.contains("\"/${part}\"") { o.types = splice_text(o.types, at, at, "<${prefix_of(o.types)}Override PartName=\"/${part}\" ContentType=\"${TYPE_BASE}.${content}+xml\"/>") }
+    let end = (try o.links.rfind("</")).ok() ?? o.links.len()
+    let target = if part.starts_with(folder) { cut(part, folder.len(), part.len()) } else { "/${part}" }
+    o.links = splice_text(o.links, end, end, "<${prefix_of(o.links)}Relationship Id=\"${id}\" Type=\"${REL_NS}/${kind}\" Target=\"${target}\"/>")
+    id
+}
+
+/// Takes the elements out for which `gone` is true.
+priv fn without(s: str, name: str, gone: (str) -> bool) -> str {
+    let out = ""
+    let done: u64 = 0
+    let x = Xml {}
+    while x.next(s) {
+        if !x.opens(s, name) { continue }
+        let from = x.from
+        x.skip(s)
+        if !gone(cut(s, from, x.at)) { continue }
+        out.push(s[done..from])
+        done = x.at
+    }
+    out.push(s[done..])
+    out
+}
+
+/// The bytes of the book as an XLSX file, made from the file it came from.
+pub fn Book.write_xlsx(mut b: Book) -> std.bytes.Bytes {
+    b.settle_tables()
+    b.package().write()
+}
+
+/// Gives each column of a table a header of its own, as Excel does: it calls a file broken if a
+/// header cell is empty, a number, or the same as another.
+priv fn Book.settle_tables(mut b: Book) {
+    let m = Moves { sheets: [], gone: [], any: false }
+    for si in 0..b.sheets.len() {
+        let heads: Vec<Entry> = []
+        if b.sheets[si].part.is_empty() || (!b.sheets[si].cells_changed && b.sheets[si].splices.is_empty()) { continue }
+        if b.file is .Some(f) {
+            for l in f.links(b.sheets[si].part) {
+                if l.outside || l.kind != "table" { continue }
+                if f.text(l.target) is .Some(old) { let _ = write_table(b, si, old, m, mut heads) }
+            }
+        }
+        for h in heads { b.set_text(si, h.r, h.c, h.text) }
+    }
+}
+
+priv fn Book.package(b: Book) -> Package {
+    let p = new_package()
+    let main = "xl/workbook.xml"
+    if b.file is .Some(f) {
+        p = Package {}
+        for x in f.parts {
+            let data = std.bytes.Bytes.with_capacity(x.data.len())
+            data.push_bytes(x.data.view_of())
+            p.parts.push(Part { name: x.name.clone(), deflated: x.deflated, crc: x.crc, size: x.size, data: move data })
+        }
+        main = b.main_part.clone()
+    }
+    let folder = part_folder(main)
+    let links = p.links(main)
+    let o = Outside { types: p.text("[Content_Types].xml") ?? "", links: p.text(links_part(main)) ?? "", next: 1 }
+    while o.links.contains("\"rIdB${o.next}\"") { o.next += 1 }
+    let w = p.text(main) ?? ""
+
+    let styles_part = linked(links, "styles") ?? "${folder}styles.xml"
+    if p.find(styles_part) is .None {
+        p.put(styles_part, new_package().text("xl/styles.xml") ?? "")
+        let _ = o.add(styles_part, "styles", "styles", folder)
+    }
+    let (styles, map) = write_styles(b, p.text(styles_part) ?? "")
+    p.put(styles_part, styles)
+    while map.len() < b.styles.len() { map.push(0) }
+
+    let m = Moves { sheets: [], gone: [], any: false }
+    for s in b.sheets {
+        if s.part.is_empty() { continue }
+        if !s.splices.is_empty() || s.name != s.first_name { m.any = true }
+        m.sheets.push((s.first_name.clone(), s.name.clone(), s.splices.clone()))
+    }
+
+    // Strings that cells of the file share.
+    let strings_part = linked(links, "sharedStrings")
+    let t = Strings { places: Map.new(), new: [], had: 0 }
+    let old_strings = if strings_part is .Some(n) { p.text(n) ?? "" } else { "" }
+    if !old_strings.is_empty() {
+        let list = read_strings(old_strings)
+        t.had = list.len()
+        for i in 0..list.len() { if !t.places.contains(list[i]) { t.places.put(list[i].clone(), i) } }
+    }
+
+    // Formulas that fill other cells need a note about it.
+    let metadata = linked(links, "sheetMetadata")
+    let dynamic = if metadata is .Some(n) { (p.text(n) ?? "").contains("XLDAPR") } else { false }
+    if metadata is .None {
+        for s in b.sheets { for f in s.forms { if f.live && f.multi && (f.rows > 1 || f.cols > 1 || is_array(f.p)) { dynamic = true } } }
+        if dynamic {
+            p.put("${folder}metadata.xml", "${HEAD}${DYNAMIC}")
+            let _ = o.add("${folder}metadata.xml", "sheetMetadata", "sheetMetadata", folder)
+        }
+    }
+
+    // Sheets
+    let q = prefix_of(w)
+    let list = ""
+    let old_ids: Map<str, u64> = Map.new()
+    let top_id: u64 = 0
+    let others: Vec<(u64, str)> = []
+    let order: Vec<u32> = []
+    let old_places: Vec<str> = []
+    let x = Xml {}
+    while x.next(w) {
+        if !x.opens(w, "sheet") { continue }
+        let id = x.attr(w, "r:id") ?? attr_ending(x, w, ":id")
+        let part = ""
+        let sheet = false
+        for l in links { if l.id == id { part = l.target.clone(); sheet = l.kind == "worksheet" } }
+        old_ids.put(part.clone(), x.count(w, "sheetId"))
+        top_id = std.num.max(top_id, x.count(w, "sheetId"))
+        old_places.push(part.clone())
+        if sheet {
+            let have = false
+            for s in b.sheets { if s.part == part { have = true } }
+            if !have {
+                m.gone.push(x.attr(w, "name") ?? "")
+                m.any = true
+                p.drop(part)
+                p.drop(links_part(part))
+                o.types = without(o.types, "Override") { e => e.contains("\"/${part}\"") }
+                o.links = without(o.links, "Relationship") { e => e.contains("\"${id}\"") }
+            }
+        } else { others.push((old_places.len() - 1, cut(w, x.from, x.to))) }
+    }
+    let new_places: Vec<str> = []
+    let number: u64 = 1
+    for si in 0..b.sheets.len() {
+        let s = b.sheets[si]
+        // A sheet with only a chart keeps its place.
+        for k in others { if k.0 == new_places.len() { list.push(k.1); new_places.push(old_places[k.0].clone()) } }
+        let part = s.part.clone()
+        let link = ""
+        if part.is_empty() {
+            while p.find("${folder}worksheets/sheet${number}.xml") is .Some(_) { number += 1 }
+            part = "${folder}worksheets/sheet${number}.xml"
+            link = o.add(part, "worksheet", "worksheet", folder)
+            p.put(part, write_sheet(b, si, "", map, mut t, m, dynamic))
+        } else {
+            for l in links { if l.target == part { link = l.id.clone() } }
+            if s.cells_changed || s.look_changed || !s.splices.is_empty() || m.any { p.put(part, write_sheet(b, si, p.text(part) ?? "", map, mut t, m, dynamic)) }
+            follow_links(mut p, b, si, part, m)
+        }
+        let sheet_id = old_ids.lookup(part) ?? 0
+        if sheet_id == 0 {
+            top_id += 1
+            sheet_id = top_id
+        }
+        new_places.push(part)
+        order.push(s.id)
+        list.push("<${q}sheet name=\"${escape(s.name)}\" sheetId=\"${sheet_id}\"${if s.hidden { " state=\"hidden\"" } else { "" }} r:id=\"${link}\"/>")
+    }
+    for k in others { if !new_places.contains(old_places[k.0]) { list.push(k.1); new_places.push(old_places[k.0].clone()) } }
+    if m.any {
+        for i in 0..p.parts.len() {
+            let name = p.parts[i].name.clone()
+            if !name.contains("charts/chart") && !name.contains("chartEx") { continue }
+            if !name.ends_with(".xml") { continue }
+            let old = p.text(name) ?? ""
+            let new = follow(old, "", [], m)
+            if new != old { p.put(name, new) }
+        }
+    }
+
+    if !t.new.is_empty() {
+        let q = if old_strings.is_empty() { "" } else { prefix_of(old_strings) }
+        let more = std.bytes.Bytes.with_capacity(old_strings.len() + t.new.len() * 40)
+        let count = t.had + t.new.len()
+        let head = "${HEAD}<sst xmlns=\"${MAIN_NS}\" uniqueCount=\"${count}\">"
+        let rest: u64 = 0
+        if find_element(old_strings, "sst", 0) is .Some(e) {
+            head = "${old_strings[0..e.from]}${with_attr(with_attr(cut(old_strings, e.from, e.inner_from), "count", ""), "uniqueCount", "${count}")}"
+            if e.inner_from == e.to { head = "${cut(head, 0, (try head.rfind("/")).ok() ?? head.len())}>" }
+            rest = e.inner_from
+            more.push_str(head)
+            more.push_str(old_strings[rest..e.inner_to])
+        } else { more.push_str(head) }
+        for s in t.new {
+            more.push_str("<${q}si>")
+            more.push_str(text_element(s, q))
+            more.push_str("</${q}si>")
+        }
+        more.push_str("</${q}sst>")
+        let part = strings_part.clone() ?? "${folder}sharedStrings.xml"
+        if strings_part is .None { let _ = o.add(part, "sharedStrings", "sharedStrings", folder) }
+        p.put(part, more.into_str_lossy())
+    }
+
+    // The list of the order to calculate in is out of date now.
+    if linked(links, "calcChain") is .Some(n) {
+        p.drop(n)
+        o.types = without(o.types, "Override") { e => e.contains("/calcChain.xml\"") }
+        o.links = without(o.links, "Relationship") { e => e.contains("/calcChain\"") }
+    }
+    p.put(main, write_workbook(b, w, q, list, new_places))
+    p.put("[Content_Types].xml", o.types)
+    p.put(links_part(main), o.links)
+    p
+}
+
+/// The parts that belong to a sheet: tables, drawings and comments.
+priv fn follow_links(mut p: Package, b: Book, si: u64, part: str, m: Moves) {
+    let s = b.sheets[si]
+    if !s.cells_changed && s.splices.is_empty() && !m.any { return }
+    for l in p.links(part) {
+        if l.outside { continue }
+        let .Some(old) = p.text(l.target) else { continue }
+        let new = old.clone()
+        if l.kind == "table" {
+            let heads: Vec<Entry> = []
+            if write_table(b, si, old, m, mut heads) is .Some(x) { new = x }
+        } else if s.splices.is_empty() { continue } else if l.kind == "drawing" || l.kind == "vmlDrawing" { new = write_drawing(old, s.splices) } else if l.kind == "comments" || l.kind == "threadedComment" { new = follow(old, s.first_name, s.splices, m) }
+        if new != old { p.put(l.target, new) }
+    }
+}
+
+priv fn write_workbook(b: Book, w: str, q: str, list: str, places: Vec<str>) -> str {
+    let out = w.clone()
+    let names = ""
+    for n in b.names {
+        if n.name == "_xlnm._FilterDatabase" { continue }
+        let at = ""
+        if n.sheet != 0 {
+            let .Some(i) = b.index(n.sheet) else { continue }
+            at = " localSheetId=\"${list_place(b, i, places)}\""
+        }
+        names.push("<${q}definedName name=\"${escape(n.name)}\"${at}${n.attrs}>${escape(n.src)}</${q}definedName>")
+    }
+    for i in 0..b.sheets.len() {
+        if b.sheets[i].filter is .Some(a) {
+            let r = "$$${col_name(a.c0)}$$${a.r0 + 1}:$$${col_name(a.c1)}$$${a.r1 + 1}"
+            names.push("<${q}definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"${list_place(b, i, places)}\" hidden=\"1\">${escape(quote_sheet(b.sheets[i].name))}!${r}</${q}definedName>")
+        }
+    }
+    let sheets_ = find_element(out, "sheets", 0) ?? Place { from: 0, to: 0, inner_from: 0, inner_to: 0 }
+    let head = "<${q}sheets>"
+    if sheets_.inner_from > sheets_.from { head = cut(out, sheets_.from, sheets_.inner_from).replace("/>", ">") }
+    // Files from other writers may have the namespace of links elsewhere, or not at all.
+    if !w.contains("xmlns:r=") { head = with_attr(head, "xmlns:r", REL_NS) }
+    let names_xml = if names.is_empty() { "" } else { "<${q}definedNames>${names}</${q}definedNames>" }
+    let calc = "<${q}calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>"
+    if find_element(out, "calcPr", 0) is .Some(e) { out = splice_text(out, e.from, e.to, with_attr(cut(out, e.from, e.to), "fullCalcOnLoad", "1")) } else {
+        let at = sheets_.to
+        for name in ["functionGroups", "externalReferences", "definedNames"] { if find_element(out, name, 0) is .Some(e) { at = std.num.max(at, e.to) } }
+        out = splice_text(out, at, at, calc)
+    }
+    if find_element(out, "definedNames", 0) is .Some(e) { out = splice_text(out, e.from, e.to, names_xml) } else {
+        let at = sheets_.to
+        for name in ["functionGroups", "externalReferences"] { if find_element(out, name, 0) is .Some(e) { at = std.num.max(at, e.to) } }
+        out = splice_text(out, at, at, names_xml)
+    }
+    out = splice_text(out, sheets_.from, sheets_.to, "${head}${list}</${q}sheets>")
+    if find_element(out, "workbookView", 0) is .Some(e) { out = splice_text(out, e.from, e.inner_from, with_attr(cut(out, e.from, e.inner_from), "activeTab", "${list_place(b, b.active, places)}")) }
+    if find_element(out, "workbookPr", 0) is .Some(e) { out = splice_text(out, e.from, e.inner_from, with_attr(cut(out, e.from, e.inner_from), "date1904", "")) }
+    out
+}
+
+/// The place of a sheet in the file's list, which has sheets that Bloodsheet does not show.
+priv fn list_place(b: Book, si: u64, places: Vec<str>) -> u64 {
+    let n: u64 = 0
+    let k: u64 = 0
+    for p in places {
+        let ours = true
+        if b.file is .Some(_) && !b.has_part(p) && !p.contains("worksheets/") { ours = false }
+        if ours {
+            if n == si { return k }
+            n += 1
+        }
+        k += 1
+    }
+    si
+}
+
+priv fn Book.has_part(b: Book, p: str) -> bool {
+    for s in b.sheets { if s.part == p { return true } }
+    false
+}

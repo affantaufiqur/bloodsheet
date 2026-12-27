@@ -1,0 +1,69 @@
+/// Dates as spreadsheets count them: days since the end of 1899, with the time as a fraction.
+namespace bloodsheet
+
+@derive(Copy, Eq, Show)
+pub struct Date { pub y: i64, pub m: i64, pub d: i64 }
+
+@derive(Copy, Eq, Show)
+pub struct Moment { pub date: Date, pub hour: i64, pub min: i64, pub sec: i64, pub nano: i64, pub weekday: i64 }
+
+pub const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+pub const DAYS: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01. A month past 12 or a day past the month's end carries over.
+pub fn days_from(y: i64, m: i64, d: i64) -> i64 {
+    let y = y + floor_div(m - 1, 12)
+    let m = m - floor_div(m - 1, 12) * 12
+    let y2 = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(y2, 400)
+    let yoe = y2 - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468 + d - 1
+}
+
+pub fn date_of(days: i64) -> Date {
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400
+    Date { y: if m <= 2 { y + 1 } else { y }, m, d: doy - (153 * mp + 2) / 5 + 1 }
+}
+
+pub fn month_days(y: i64, m: i64) -> i64 { days_from(y, m + 1, 1) - days_from(y, m, 1) }
+
+/// Excel counts a February 29, 1900 that never was, so days before it are one off.
+pub fn serial_of(y: i64, m: i64, d: i64) -> f64 {
+    let n = days_from(y, m, d) + 25_569
+    (if n <= 60 { n - 1 } else { n }).to_f64()
+}
+
+pub fn valid_date(y: i64, m: i64, d: i64) -> bool { m >= 1 && m <= 12 && d >= 1 && y >= 1900 && y <= 9999 && d <= month_days(y, m) }
+
+/// The time a number stands for, rounded to `places` decimals of a second.
+pub fn moment(v: f64, places: u64) -> Option<Moment> {
+    if !(v >= 0.0 && v < 2_958_466.0) { return .None }
+    let unit: i64 = 1
+    for _ in 0..places { unit *= 10 }
+    let days = std.f64.floor(v).to_i64()
+    let ticks = std.f64.round((v - std.f64.floor(v)) * 86_400.0 * unit.to_f64()).to_i64()
+    if ticks >= 86_400 * unit {
+        days += 1
+        ticks = 0
+    }
+    let real = if days < 60 { days + 1 } else { days }
+    let secs = ticks / unit
+    let nano = (ticks % unit) * (1_000_000_000 / unit)
+    let weekday = (days + 6) % 7
+    .Some(Moment { date: date_of(real - 25_569), hour: secs / 3600, min: secs / 60 % 60, sec: secs % 60, nano, weekday })
+}

@@ -1,0 +1,32 @@
+/// Tests for the agent's tools and the protocol around them.
+namespace bloodsheet
+
+priv fn ask(mut d: Desk, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, Pages, std.tasks.Tasks } { match d.run(name, args) { .Ok(t) => t, .Err(e) => "ERR ${e}" } }
+
+test "an agent writes, reads and undoes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, Pages, std.tasks.PoolTasks } {
+        let d = Desk {}
+        assert ask(mut d, "read_range", "{}").starts_with("ERR No document")
+        let _ = ask(mut d, "create_document", "{}")
+        assert ask(mut d, "write_cells", r#"{"start":"B2","rows":[[1,"=B2*2"],[null,"x"]]}"#) == r#"{"written":"B2:C3","results":{"C2":"2"}}"#
+        assert ask(mut d, "read_range", r#"{"range":"B2:C3"}"#).contains(r#""rows":[["1","2"],["","x"]],"inputs":{"C2":"=B2*2"}"#)
+        assert ask(mut d, "write_cells", r#"{"start":"A1","rows":[["=SUM("]]}"#).starts_with("ERR A1:")
+        assert ask(mut d, "undo", "{}") == r#"{"steps":1}"#
+        assert ask(mut d, "read_range", r#"{"range":"B2"}"#).contains(r#""rows":[[""]]"#)
+        assert ask(mut d, "read_range", "[]").starts_with("ERR")
+        assert ask(mut d, "read_range", "{").starts_with("ERR")
+    }
+}
+
+test "each tool in the list is one that runs, and the list is JSON" {
+    let doc = std.json.Doc.parse(agent_tools())?
+    let root = doc.root()
+    assert root.is_array()
+    let it = root.elems()
+    let n: u64 = 0
+    while it.next(root) is .Some(t) {
+        assert t.get("name") is .Some(x) && is_tool(x.as_str() ?? "")
+        n += 1
+    }
+    assert n == 15
+}

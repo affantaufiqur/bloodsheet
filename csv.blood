@@ -1,0 +1,439 @@
+/// Reads and writes CSV files. Rows that nobody changes keep the bytes they had.
+namespace bloodsheet
+
+/// The bytes of a file as text: UTF-8, or else UTF-16 with a mark, or else Windows-1252.
+priv fn decode(move bytes: Vec<u8>, mut o: Csv) -> str needs { std.tasks.Tasks } {
+    let n = bytes.len()
+    if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        // It stays in the text, and the first line starts after it.
+        o.bom = true
+    }
+    if n >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) || (bytes[0] == 0xfe && bytes[1] == 0xff)) {
+        o.bom = true
+        let big = bytes[0] == 0xfe
+        let out = ""
+        let i: u64 = 2
+        let high: u32 = 0
+        while i + 1 < n {
+            let u = if big { bytes[i].to_u32() * 256 + bytes[i + 1].to_u32() } else { bytes[i + 1].to_u32() * 256 + bytes[i].to_u32() }
+            i += 2
+            if u >= 0xd800 && u < 0xdc00 {
+                high = u
+                continue
+            }
+            if u >= 0xdc00 && u < 0xe000 {
+                if high != 0 { std.text.push_scalar(mut out, 0x10000 + (high - 0xd800) * 1024 + (u - 0xdc00)) }
+                high = 0
+                continue
+            }
+            std.text.push_scalar(mut out, u)
+        }
+        return out
+    }
+    if is_utf8(bytes) { return (try std.Vec.into_str(move bytes)).ok() ?? "" }
+    if o.bom { return std.text.from_utf8_lossy(bytes.view_range(3, n)) }
+    let out = ""
+    for b in bytes { std.text.push_char(mut out, std.text.windows_1252_char(b)) }
+    out
+}
+
+/// How many bytes of a file one processor reads at a time.
+priv const CHUNK: u64 = 8_000_000
+
+priv fn is_utf8(bytes: Vec<u8>) -> bool needs { std.tasks.Tasks } {
+    let n = bytes.len()
+    // Between two characters.
+    let cuts: Vec<u64> = [0]
+    for k in 1..n / CHUNK + 1 {
+        let at = k * CHUNK
+        for _ in 0..3 { if at < n && bytes[at] & 0xc0 == 0x80 { at += 1 } }
+        cuts.push(std.num.min(at, n))
+    }
+    cuts.push(n)
+    let good = std.tasks.for_n_bounded(cuts.len() - 1, std.tasks.Tasks.width()) { k => (try std.bytes.validate_utf8(bytes.view_range(cuts[k], cuts[k + 1]))).ok() is .Some(_) }
+    for g in good { if !g { return false } }
+    true
+}
+
+/// The separator that splits the first lines into the same number of fields, more than one.
+priv fn find_delimiter(s: str) -> u8 {
+    let best: u8 = ','
+    let most: u64 = 0
+    let all: Vec<u8> = [',', '\t', ';', '|']
+    for d in all {
+        let counts: Vec<u64> = []
+        let quoted = false
+        let k: u64 = 0
+        let i: u64 = 0
+        while i < s.len() && i < 65_536 && counts.len() < 20 {
+            let c = s.byte(i)
+            if c == '"' { quoted = !quoted }
+            if !quoted && c == d { k += 1 }
+            if !quoted && c == '\n' {
+                counts.push(k)
+                k = 0
+            }
+            i += 1
+        }
+        if counts.is_empty() { counts.push(k) }
+        // Lines like the first one, times what they have.
+        let same: u64 = 0
+        for x in counts { if x == counts[0] { same += 1 } }
+        let score = if counts[0] == 0 { 0 } else { same * 1000 / counts.len() * 100 + std.num.min(counts[0], 99) }
+        if score > most {
+            most = score
+            best = d
+        }
+    }
+    best
+}
+
+/// Gives a number format a look, for the fields that show with it.
+priv fn learn(mut b: Book, mut seen: Seen, code: str) {
+    let format = b.format_id(code)
+    let style = b.intern(Style { format })
+    seen.codes.push(code.clone())
+    seen.styles.push(style)
+    seen.formats.push(b.formats[format.to_u64()].clone())
+    if code == "yyyy-mm-dd" { seen.day = style }
+    if code.starts_with("0.") && code.replace("0", "") == "." {
+        while seen.places.len() < code.len() { seen.places.push(0) }
+        seen.places[code.len() - 2] = style
+    }
+}
+
+priv fn digits_in(t: str, from: u64, to: u64) -> i64 {
+    let v: i64 = 0
+    for i in from..to { v = v * 10 + (t.byte(i) - '0').to_i64() }
+    v
+}
+
+priv fn as_text(t: str, words: bool) -> Cell {
+    let own = ""
+    if words { own.push(t) }
+    Cell { v: .Text(own) }
+}
+
+/// The value of a field. A number, date or the like only if it shows the same text again.
+/// If `seen` does not know its number format yet, `miss` says which one it is.
+priv fn read_field(seen: Seen, text: str, a: u64, b: u64, words: bool, mut miss: str) -> Cell from {} {
+    let t = text[a..b]
+    let n = t.len()
+    if n == 0 { return Cell {} }
+    if n > 40 { return as_text(t, words) }
+    let i: u64 = if t.byte(0) == '-' { 1 } else { 0 }
+    let from = i
+    while i < n && std.text.is_ascii_digit(t.byte(i)) { i += 1 }
+    let whole_ = i - from
+    let simple_ = whole_ > 0 && (whole_ == 1 || t.byte(from) != '0')
+    if simple_ && i == n {
+        if whole_ > 15 || (from == 1 && t.byte(1) == '0') { return as_text(t, words) }
+        let v = digits_in(t, from, n).to_f64()
+        return Cell { v: .Num(if from == 1 { 0.0 - v } else { v }) }
+    }
+    if simple_ && i < n && t.byte(i) == '.' {
+        let dot = i
+        i += 1
+        while i < n && std.text.is_ascii_digit(t.byte(i)) { i += 1 }
+        let places = i - dot - 1
+        if i == n && places > 0 && whole_ + places <= 15 {
+            // Both are exact, so that this gives the number that is nearest to the text.
+            let v = (digits_in(t, from, dot) * POWERS[places] + digits_in(t, dot + 1, n)).to_f64() / POWERS[places].to_f64()
+            if from == 1 {
+                if v == 0.0 { return as_text(t, words) }
+                v = 0.0 - v
+            }
+            // General shows a number as it is if it is short and does not end with 0.
+            if t.byte(n - 1) != '0' && whole_ + places <= 10 { return Cell { v: .Num(v) } }
+            if places < seen.places.len() && seen.places[places] != 0 { return Cell { v: .Num(v), s: seen.places[places] } }
+            miss = "0.${"0".repeat(places)}"
+            return Cell { v: .Num(v) }
+        }
+    }
+    let first = t.byte(0)
+    if n == 10 && whole_ == 4 && first >= '1' && t.byte(4) == '-' && t.byte(7) == '-' {
+        let ok = true
+        for k in [5u64, 6u64, 8u64, 9u64] { if !std.text.is_ascii_digit(t.byte(k)) { ok = false } }
+        if ok {
+            let y = digits_in(t, 0, 4)
+            let m = digits_in(t, 5, 7)
+            let d = digits_in(t, 8, 10)
+            if y > 1900 && valid_date(y, m, d) {
+                if seen.day == 0 { miss = "yyyy-mm-dd" }
+                return Cell { v: .Num(serial_of(y, m, d)), s: seen.day }
+            }
+        }
+    }
+    if t == "TRUE" || t == "FALSE" { return Cell { v: .Bool(t == "TRUE") } }
+    let digits = whole_ > 0
+    if !digits { for k in 0..n { if std.text.is_ascii_digit(t.byte(k)) { digits = true; break } } }
+    if !digits || n > 24 || first == '+' || first == '=' || first == '\'' || !may_be_number(t) { return as_text(t, words) }
+    let own = ""
+    own.push(t)
+    let typed = read_typed(own, false)
+    let .Num(v) = typed.v else { return as_text(t, words) }
+    // 3/4/2024 is a day in March or in April.
+    let code = typed.code.clone()
+    if t.contains("/") {
+        let parts: Vec<i64> = []
+        for p in cut(t, 0, (try t.find(" ")).ok() ?? n).split("/") { parts.push(std.num.parse_i64(p) ?? 0) }
+        if parts.len() != 3 || (parts[0] <= 12 && parts[1] <= 12 && parts[0] != parts[1]) { return as_text(t, words) }
+    }
+    // Something like .5 or 1e5.
+    if code.is_empty() { return as_text(t, words) }
+    let k: u64 = 0
+    while k < seen.codes.len() && seen.codes[k] != code { k += 1 }
+    if k < seen.codes.len() {
+        return if seen.formats[k].number(v).text == t { Cell { v: .Num(v), s: seen.styles[k] } } else { as_text(t, words) }
+    }
+    if NumFmt.parse(code).number(v).text != t { return as_text(t, words) }
+    miss = move code
+    Cell { v: .Num(v) }
+}
+
+/// The value of a field whose number format is known.
+priv fn known_field(seen: Seen, text: str, from: u64, to: u64, words: bool) -> Cell from {} {
+    let miss = ""
+    read_field(seen, text, from, to, words, mut miss)
+}
+
+priv const POWERS: [i64; 16] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000]
+
+/// Whether a text with digits can be a date, a time, an amount or the like: a quick look, for speed.
+/// `Name 12` and `B-1042` cannot.
+priv fn may_be_number(t: str) -> bool {
+    let first = t.byte(0)
+    if !std.text.is_ascii_alpha(first) { return true }
+    // Rp 5,000, and Dec 27, 2026
+    if first == 'R' { return true }
+    let k: u64 = 0
+    while k < t.len() && std.text.is_ascii_alpha(t.byte(k)) { k += 1 }
+    k >= 3 && month_named(t[0..k]) is .Some(_)
+}
+
+pub fn read_csv(move bytes: Vec<u8>, name: str, tabs: bool, day_first: bool) -> Book needs { std.tasks.Tasks } { read_csv_with(move bytes, name, tabs, day_first, WORK_ROOM) }
+
+/// Lines that one processor read.
+struct Stretch { rows: Rows, codes: Vec<str> = [], end: u64 = 0, width: u64 = 0, used: u64 = 0, last: u64 = 0, quotes: u64 = 0, fields: u64 = 0, whole: bool = true }
+
+/// Notes a number format, before it is known which look of the book shows it.
+priv fn note(mut seen: Seen, code: str) {
+    seen.codes.push(code.clone())
+    seen.styles.push(1)
+    seen.formats.push(NumFmt.parse(code))
+    if code == "yyyy-mm-dd" { seen.day = 1 }
+    if code.starts_with("0.") && code.replace("0", "") == "." {
+        while seen.places.len() < code.len() { seen.places.push(0) }
+        seen.places[code.len() - 2] = 1
+    }
+}
+
+/// Finds the lines that start from `at` up to `stop`, and the number formats that their fields have.
+priv fn read_stretch(s: str, d: u8, at: u64, stop: u64) -> Stretch {
+    let n = s.len()
+    let at = at
+    let x = Stretch { rows: no_rows() }
+    let seen = Seen {}
+    let miss = ""
+    while at < stop {
+        let start = at
+        let c: u64 = 0
+        // Whether its only end of line is at its end.
+        let simple = true
+        loop {
+            let from = at
+            let quoted = at < n && s.byte(at) == '"'
+            if quoted {
+                x.quotes += 1
+                at += 1
+                while at < n {
+                    at = std.text.find_byte_in(s, at, n, '"')
+                    if at + 1 < n && s.byte(at + 1) == '"' {
+                        at += 2
+                        continue
+                    }
+                    break
+                }
+                at = std.num.min(at + 1, n)
+            }
+            while at < n && s.byte(at) != d && s.byte(at) != '\n' && s.byte(at) != '\r' { at += 1 }
+            if quoted && std.text.find_byte_in(s, from, at, '\n') < at { simple = false }
+            // Look once at each field, to know all number formats from here on.
+            if at > from {
+                let v = Cell {}
+                if quoted {
+                    let field = unquoted(s, from, at)
+                    v = read_field(seen, field, 0, field.len(), false, mut miss)
+                } else { v = read_field(seen, s, from, at, false, mut miss) }
+                if !miss.is_empty() {
+                    note(mut seen, miss)
+                    miss = ""
+                }
+                if !(v.v is .Empty) {
+                    if c >= x.used { x.used = c + 1 }
+                    x.last = x.rows.len() + 1
+                }
+            }
+            c += 1
+            if at < n && s.byte(at) == d {
+                at += 1
+                continue
+            }
+            break
+        }
+        x.fields += c
+        if c > x.width { x.width = c }
+        if at - start > 0xffff_ffff {
+            x.whole = false
+            break
+        }
+        let len = (at - start).to_u32()
+        if at < n && s.byte(at) == '\r' && (at + 1 == n || s.byte(at + 1) != '\n') { simple = false }
+        x.rows.push_line(start, len, simple)
+        at += if at + 1 < n && s.byte(at) == '\r' && s.byte(at + 1) == '\n' { 2 } else { 1 }
+    }
+    x.end = std.num.min(at, n)
+    x.codes = move seen.codes
+    x
+}
+
+priv fn quotes_in(s: [u8], from: u64, to: u64) -> u64 { std.bytes.count_byte(s[from..to], '"') }
+
+/// Where lines probably start, about each `chunk` bytes. Quotes tell what is between them, unless
+/// a field has a quote of its own.
+priv fn find_starts(s: str, at: u64, chunk: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let n = s.len()
+    let count = (n - at) / chunk + 1
+    let odd = std.tasks.for_n_bounded(count, std.tasks.Tasks.width()) { k =>
+        quotes_in(s, at + k * chunk, std.num.min(at + (k + 1) * chunk, n)) % 2 == 1
+    }
+    let out: Vec<u64> = [at]
+    let inside = false
+    for k in 1..count {
+        if odd[k - 1] { inside = !inside }
+        let i = at + k * chunk
+        let quoted = inside
+        while i < n && (quoted || s.byte(i) != '\n') {
+            if s.byte(i) == '"' { quoted = !quoted }
+            i += 1
+        }
+        if i + 1 < n && i + 1 > out[out.len() - 1] { out.push(i + 1) }
+    }
+    out.push(n)
+    out
+}
+
+/// Reads a CSV file. Its text stays in memory, and rows find their cells in it when someone looks.
+/// `room` is how many cells may be apart from it.
+pub fn read_csv_with(move bytes: Vec<u8>, name: str, tabs: bool, day_first: bool, room: u64) -> Book needs { std.tasks.Tasks } { read_in_chunks(move bytes, name, tabs, day_first, room, CHUNK) }
+
+/// Reads parts of the file at the same time. Each part has to end where the next one starts: if one
+/// does not, its lines are read again from the right place.
+pub fn read_in_chunks(move bytes: Vec<u8>, name: str, tabs: bool, day_first: bool, room: u64, chunk: u64) -> Book needs { std.tasks.Tasks } {
+    let b = Book.new()
+    b.day_first = day_first
+    let o = Csv {}
+    let s = decode(move bytes, mut o)
+    let d: u8 = if tabs { '\t' } else { find_delimiter(s) }
+    o.delimiter = d
+    o.tabs = tabs
+    let seen = Seen {}
+    let n = s.len()
+    let at: u64 = if s.starts_with("\u{feff}") { 3 } else { 0 }
+    o.end_line = n == at || s.byte(n - 1) == '\n' || s.byte(n - 1) == '\r'
+    let starts = find_starts(s, at, chunk)
+    let parts = std.tasks.for_n_bounded(starts.len() - 1, std.tasks.Tasks.width()) { k => read_stretch(s, d, starts[k], starts[k + 1]) }
+    let rows = no_rows()
+    let width: u64 = 0
+    let used: u64 = 0
+    let last: u64 = 0
+    let quotes: u64 = 0
+    let fields: u64 = 0
+    let whole = true
+    let k: u64 = 0
+    for part in move parts {
+        let p = move part
+        if whole {
+            if starts[k] != at { p = read_stretch(s, d, at, starts[k + 1]) }
+            for code in p.codes { if !seen.codes.contains(code) { learn(mut b, mut seen, code) } }
+            if p.last > 0 { last = rows.len() + p.last }
+            width = std.num.max(width, p.width)
+            used = std.num.max(used, p.used)
+            quotes += p.quotes
+            fields += p.fields
+            whole = p.whole
+            at = p.end
+            rows.append(move p.rows)
+        }
+        k += 1
+    }
+    o.quote_all = fields > 0 && quotes == fields
+    b.cut_off = !whole || rows.len() > MAX_ROWS.to_u64()
+    b.sheets[0].width = width.to_u32()
+    b.sheets[0].text_cols = used.to_u32()
+    b.sheets[0].extent = (last.to_u32(), used.to_u32())
+    b.sheets[0].work_room = room
+    b.sheets[0].name = sheet_name_from(name)
+    b.sheets[0].delimiter = d
+    b.sheets[0].seen = move seen
+    b.sheets[0].text = move s
+    b.sheets[0].rows = move rows
+    let first = b.sheets[0].raw_row(b.sheets[0].row_at(0))
+    if first is .Some(p) { o.crlf = p.0 + p.1 + 1 < n && b.sheets[0].text.byte(p.0 + p.1) == '\r' && b.sheets[0].text.byte(p.0 + p.1 + 1) == '\n' }
+    b.csv = .Some(o)
+    // Small sheets are faster with their cells at hand.
+    if fields <= room { for r in 0..b.sheets[0].rows.len() { let _ = warm(mut b.sheets[0], r) } }
+    b.sheets[0].turned = []
+    b
+}
+
+/// The text of a field in quotes.
+priv fn unquoted(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    let a = from + 1
+    let i = a
+    while i < to {
+        i = std.text.find_byte_in(s, i, to, '"')
+        if i + 1 < to && s.byte(i + 1) == '"' {
+            out.push(s[a..i + 1])
+            i += 2
+            a = i
+            continue
+        }
+        break
+    }
+    out.push(s[a..std.num.min(i, to)])
+    if i + 1 < to { out.push(s[i + 1..to]) }
+    out
+}
+
+/// A name for a sheet, from the name of a file.
+pub fn sheet_name_from(name: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for ch in name.chars() {
+        let c: u32 = ch
+        if c == '[' || c == ']' || c == ':' || c == '*' || c == '?' || c == '/' || c == '\\' || c == '\'' { continue }
+        if n < 31 { std.text.push_scalar(mut out, c) }
+        n += 1
+    }
+    let t = out.trim().clone()
+    if t.is_empty() { "Sheet1" } else { t }
+}
+
+/// The text of a cell in a CSV file: what it shows, or more if that would lose digits.
+pub fn Book.field(b: Book, v: Value, style: u32) -> str {
+    let .Num(n) = v else { return v.text() }
+    let f = b.formats[b.style_of(style).format.to_u64()]
+    if f.is_general() || !f.shows_number() { return exact(n) }
+    let t = f.number(n).text
+    let back = read_typed(t, b.day_first).v
+    if back is .Num(m) && (m == n || std.f64.abs(m - n) < 1e-9) { return t }
+    if f.is_date() && n >= 0.0 && n < 2_958_466.0 {
+        let (time, day) = f.shows()
+        // The time on a clock, or a day with the time that it has.
+        let code: str = if !day { "hh:mm:ss" } else if time || std.f64.floor(n) != n { "yyyy-mm-dd hh:mm:ss" } else { "yyyy-mm-dd" }
+        return NumFmt.parse(code).number(n).text
+    }
+    exact(n)
+}

@@ -1,0 +1,31 @@
+namespace bloodsheet
+
+priv fn typed(s: str) -> str {
+    let t = read_typed(s, false)
+    let kind = match t.v { .Num(_) => "n", .Text(_) => "t", .Bool(_) => "b", .Bad(_) => "e", .Empty => "-" }
+    "${kind}|${t.v.text()}|${t.code}"
+}
+
+test "reads numbers" {
+    assert typed("42") == "n|42|" && typed(" -1.5 ") == "n|-1.5|" && typed("1,234.50") == "n|1234.5|#,##0.00"
+    assert typed("1,23") == "t|1,23|" && typed("1.2.3") == "t|1.2.3|" && typed("-") == "t|-|" && typed("1e3") == "n|1000|0.00E+00"
+    assert typed("7%") == "n|0.07|0%" && typed("12.5%") == "n|0.125|0.0%"
+    assert typed("$$1,200") == "n|1200|$$#,##0" && typed("-$$5.25") == "n|-5.25|$$#,##0.00" && typed("€3") == "n|3|[$$€]#,##0"
+    assert typed("true") == "b|TRUE|" && typed("#N/A") == "e|#N/A|" && typed("hello") == "t|hello|"
+}
+
+test "reads dates and times" {
+    assert typed("2026-12-27") == "n|46383|yyyy-mm-dd"
+    assert typed("12/27/2026") == "n|46383|m/d/yyyy" && typed("27/12/2026") == "n|46383|d/m/yyyy"
+    assert typed("Dec 27, 2026") == "n|46383|mmm d, yyyy" && typed("27 december 2026") == "n|46383|d mmm yyyy"
+    assert read_typed("3/4/2026", true).v.same(.Num(serial_of(2026, 4, 3)))
+    assert typed("2026-02-30") == "t|2026-02-30|" && typed("555-1234") == "t|555-1234|" && typed("1-2-3") == "t|1-2-3|"
+    assert typed("6:00") == "n|0.25|h:mm" && typed("6 pm") == "n|0.75|h:mm AM/PM" && typed("2026-12-27 12:00") == "n|46383.5|yyyy-mm-dd hh:mm"
+    assert typed("I am") == "t|I am|" && typed("ham") == "t|ham|"
+}
+
+test "order of values" {
+    assert Value.Num(1.0).compare(.Text("a")) is .Less && Value.Text("B").compare(.Text("a")) is .Greater && Value.Text("X").compare(.Text("x")) is .Equal
+    assert Value.Num(0.1 + 0.2).compare(.Num(0.3)) is .Equal && Value.Empty.compare(.Num(0.0)) is .Equal
+    assert plain(0.1 + 0.2) == "0.3" && plain(1.0 / 3.0) == "0.333333333333333"
+}

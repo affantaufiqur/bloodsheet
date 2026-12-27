@@ -1,0 +1,526 @@
+/// Functions that turn single values into one value.
+namespace bloodsheet
+
+priv fn err(f: Fault) -> Value { .Bad(f) }
+
+/// A number that a cell can hold.
+priv fn real(n: f64) -> Value { if std.f64.is_finite(n) { .Num(n) } else { .Bad(.Num) } }
+
+priv fn arg(xs: Vec<Value>, i: u64, other: f64) -> Result<f64, Fault> {
+    if i >= xs.len() || xs[i] is .Empty { return .Ok(other) }
+    xs[i].number()
+}
+
+priv fn whole(x: f64) -> i64 { std.f64.floor(x).to_i64() }
+
+/// Rounds half away from zero at this many digits after the point.
+pub fn round_at(x: f64, digits: i64) -> f64 {
+    if digits >= 0 {
+        if digits > 15 { return x }
+        return std.num.parse_f64(fixed(x, digits.to_u64())) ?? x
+    }
+    let p = pow10(0 - digits)
+    std.f64.round(x / p) * p
+}
+
+priv fn cut_at(x: f64, digits: i64, up: bool) -> f64 {
+    let p = pow10(if digits < 0 { 0 - digits } else { digits })
+    let v = if digits < 0 { x / p } else { x * p }
+    // 1.1 * 100 is a little more than 110.
+    let near = std.f64.round(v)
+    let n = if std.f64.abs(v - near) < std.f64.abs(v) * 1e-14 { near } else if (v < 0.0) == up { std.f64.floor(v) } else { std.f64.ceil(v) }
+    if digits < 0 { n * p } else { n / p }
+}
+
+priv fn chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let code: u32 = ch
+        out.push(code)
+    }
+    out
+}
+
+priv fn some_chars(cs: Vec<u32>, from: u64, count: u64) -> str {
+    let s = ""
+    for i in from..std.num.min(from + count, cs.len()) { std.text.push_scalar(mut s, cs[i]) }
+    s
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 128 { return false } }
+    true
+}
+
+/// The place of a text in another, counted in characters. `*` and `?` stand for any if `wild`.
+priv fn place_of(what: str, within: str, start: f64, wild: bool) -> Value {
+    let hay = chars(if wild { std.text.lower(within) } else { within.clone() })
+    if start < 1.0 || start > hay.len().to_f64() + 1.0 { return err(.Value) }
+    let needle = if wild { std.text.lower(what) } else { what.clone() }
+    let pat = chars(needle)
+    let from = whole(start).to_u64() - 1
+    let any = wild && (needle.contains("*") || needle.contains("?"))
+    for i in from..hay.len() + 1 {
+        if any {
+            if wild_from(pat, 0, hay, i, false) { return .Num((i + 1).to_f64()) }
+            continue
+        }
+        if i + pat.len() > hay.len() { break }
+        let same = true
+        for k in 0..pat.len() { if hay[i + k] != pat[k] { same = false } }
+        if same { return .Num((i + 1).to_f64()) }
+    }
+    err(.Value)
+}
+
+/// Whether a text fits a pattern with `*`, `?` and `~`, from these places on.
+pub fn wild_from(pat: Vec<u32>, p0: u64, s: Vec<u32>, s0: u64, whole_text: bool) -> bool {
+    let p = p0
+    let i = s0
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if p >= pat.len() {
+            if !whole_text || i >= s.len() { return true }
+        } else if pat[p] == '*' {
+            star = .Some((p + 1, i))
+            p += 1
+            continue
+        } else if i < s.len() {
+            let exact_char = pat[p] == '~' && p + 1 < pat.len()
+            let want = if exact_char { pat[p + 1] } else { pat[p] }
+            if (pat[p] == '?' && !exact_char) || want == s[i] {
+                p += if exact_char { 2 } else { 1 }
+                i += 1
+                continue
+            }
+        }
+        let .Some((sp, si)) = star else { return false }
+        if si >= s.len() { return false }
+        star = .Some((sp, si + 1))
+        p = sp
+        i = si + 1
+    }
+}
+
+priv fn date_part(v: Value) -> Result<Moment, Fault> {
+    let n = v.number()
+    match n {
+        .Err(e) => .Err(e)
+        .Ok(x) => match moment(x, 0) { .Some(m) => .Ok(m), .None => .Err(.Num) }
+    }
+}
+
+priv fn add_months(m: Moment, by: i64) -> (i64, i64) {
+    let k = m.date.y * 12 + m.date.m - 1 + by
+    (floor_div(k, 12), k - floor_div(k, 12) * 12 + 1)
+}
+
+priv fn serial_or(y: i64, m: i64, d: i64) -> Value {
+    let v = serial_of(y, m, d)
+    if v < 0.0 || v > 2_958_465.0 { err(.Num) } else { .Num(v) }
+}
+
+/// Monday is 0.
+priv fn day_of_week(n: f64) -> i64 { (whole(n) + 5) % 7 }
+
+priv fn iso_week(n: f64) -> i64 {
+    let thursday = std.f64.floor(n) - day_of_week(n).to_f64() + 3.0
+    let .Some(m) = moment(std.f64.max(thursday, 0.0), 0) else { return 1 }
+    whole((thursday - serial_of(m.date.y, 1, 1)) / 7.0) + 1
+}
+
+priv fn days360(a: Date, b: Date) -> f64 {
+    let d1 = if a.d == 31 { 30 } else { a.d }
+    let d2 = if b.d == 31 && d1 == 30 { 30 } else { b.d }
+    ((b.y - a.y) * 360 + (b.m - a.m) * 30 + d2 - d1).to_f64()
+}
+
+/// The payment of a loan, as in PMT.
+priv fn payment(rate: f64, n: f64, pv: f64, fv: f64, early: f64) -> f64 {
+    if rate == 0.0 { return 0.0 - (pv + fv) / n }
+    let k = std.f64.pow(1.0 + rate, n)
+    0.0 - rate * (fv + pv * k) / ((1.0 + rate * early) * (k - 1.0))
+}
+
+priv fn future(rate: f64, n: f64, pay: f64, pv: f64, early: f64) -> f64 {
+    if rate == 0.0 { return 0.0 - pv - pay * n }
+    let k = std.f64.pow(1.0 + rate, n)
+    0.0 - pv * k - pay * (1.0 + rate * early) * (k - 1.0) / rate
+}
+
+priv fn interest(rate: f64, per: f64, n: f64, pv: f64, fv: f64, early: f64) -> f64 {
+    let pay = payment(rate, n, pv, fv, early)
+    if early > 0.0 && per == 1.0 { return 0.0 }
+    let owed = future(rate, per - 1.0, pay, pv, early)
+    let i = owed * rate
+    if early > 0.0 { i / (1.0 + rate) } else { i }
+}
+
+pub fn thousands(x: f64, decimals: i64, commas: bool) -> str {
+    let v = round_at(x, decimals)
+    let d = if decimals > 0 { decimals.to_u64() } else { 0 }
+    let dots = if d > 0 { ".${"0".repeat(d)}" } else { "" }
+    NumFmt.parse("${if commas { "#,##0" } else { "0" }}${dots}").number(v).text
+}
+
+/// Runs a function on numbers, or answers with the first error among them.
+priv fn nums(xs: Vec<Value>, least: u64, f: (Vec<f64>) -> Value) -> Value {
+    let ns: Vec<f64> = []
+    for x in xs { match x.number() { .Ok(n) => ns.push(n), .Err(e) => return .Bad(e) } }
+    while ns.len() < least { ns.push(0.0) }
+    f(ns)
+}
+
+pub fn simple(b: Book, f: Fn, xs: Vec<Value>) -> Value {
+    // These look at errors, all others pass them on.
+    match f {
+        .Isblank => return .Bool(xs[0] is .Empty)
+        .Iserror => return .Bool(xs[0] is .Bad(_))
+        .Iserr => return .Bool(xs[0] is .Bad(_) && !(xs[0] is .Bad(.Na)))
+        .Isna => return .Bool(xs[0] is .Bad(.Na))
+        .Isnumber => return .Bool(xs[0] is .Num(_))
+        .Istext => return .Bool(xs[0] is .Text(_))
+        .Isnontext => return .Bool(!(xs[0] is .Text(_)))
+        .Islogical => return .Bool(xs[0] is .Bool(_))
+        .Type => return .Num(match xs[0] { .Text(_) => 2.0, .Bool(_) => 4.0, .Bad(_) => 16.0, _ => 1.0 })
+        .Na => return err(.Na)
+        .True => return .Bool(true)
+        .False => return .Bool(false)
+        .Pi => return .Num(std.f64.PI)
+        _ => {}
+    }
+    for x in xs { if x is .Bad(e) { return .Bad(e) } }
+    match f {
+        .Abs => nums(xs, 1) { n => .Num(std.f64.abs(n[0])) }
+        .Sign => nums(xs, 1) { n => .Num(if n[0] > 0.0 { 1.0 } else if n[0] < 0.0 { -1.0 } else { 0.0 }) }
+        .Sqrt => nums(xs, 1) { n => if n[0] < 0.0 { err(.Num) } else { .Num(std.f64.sqrt(n[0])) } }
+        .Exp => nums(xs, 1) { n => real(std.f64.exp(n[0])) }
+        .Ln => nums(xs, 1) { n => if n[0] <= 0.0 { err(.Num) } else { .Num(std.f64.ln(n[0])) } }
+        .Log10 => nums(xs, 1) { n => if n[0] <= 0.0 { err(.Num) } else { .Num(std.f64.log10(n[0])) } }
+        .Log => nums(xs, 1) { n =>
+            let base = if n.len() > 1 { n[1] } else { 10.0 }
+            if n[0] <= 0.0 || base <= 0.0 { err(.Num) } else if base == 1.0 { err(.Div) } else if base == 10.0 { .Num(std.f64.log10(n[0])) } else if base == 2.0 { .Num(std.f64.log2(n[0])) } else { real(std.f64.ln(n[0]) / std.f64.ln(base)) }
+        }
+        .Power => nums(xs, 2) { n => operate(.Pow, .Num(n[0]), .Num(n[1])) }
+        .Mod => nums(xs, 2) { n =>
+            if n[1] == 0.0 { return err(.Div) }
+            let v = n[0] - n[1] * std.f64.floor(n[0] / n[1])
+            .Num(settle(v, n[0]))
+        }
+        .Quotient => nums(xs, 2) { n => if n[1] == 0.0 { err(.Div) } else { .Num(std.f64.trunc(n[0] / n[1])) } }
+        .Int => nums(xs, 1) { n => .Num(std.f64.floor(n[0])) }
+        .Round => nums(xs, 2) { n => real(round_at(n[0], std.f64.trunc(n[1]).to_i64())) }
+        .Roundup => nums(xs, 2) { n => real(cut_at(n[0], std.f64.trunc(n[1]).to_i64(), true)) }
+        .Rounddown | .Trunc => nums(xs, 2) { n => real(cut_at(n[0], std.f64.trunc(n[1]).to_i64(), false)) }
+        .Mround => nums(xs, 2) { n => if n[1] == 0.0 { .Num(0.0) } else if n[0] * n[1] < 0.0 { err(.Num) } else { .Num(round_at(std.f64.round(n[0] / n[1] + 1e-12) * n[1], 12)) } }
+        .Ceiling | .CeilingMath => nums(xs, 1) { n =>
+            let m = std.f64.abs(if n.len() > 1 { n[1] } else { 1.0 })
+            if m == 0.0 { return .Num(0.0) }
+            .Num(round_at(std.f64.ceil(round_at(n[0] / m, 12)) * m, 12))
+        }
+        .Floor | .FloorMath => nums(xs, 1) { n =>
+            let m = std.f64.abs(if n.len() > 1 { n[1] } else { 1.0 })
+            if m == 0.0 { return if f is .Floor { err(.Div) } else { .Num(0.0) } }
+            .Num(round_at(std.f64.floor(round_at(n[0] / m, 12)) * m, 12))
+        }
+        .Even | .Odd => nums(xs, 1) { n =>
+            let a = std.f64.ceil(std.f64.abs(n[0]))
+            let odd = a % 2.0 == 1.0
+            let v = if f is .Even { if odd { a + 1.0 } else { a } } else if odd { a } else { a + 1.0 }
+            .Num(if n[0] < 0.0 { 0.0 - v } else { v })
+        }
+        .Iseven => nums(xs, 1) { n => .Bool(std.f64.trunc(n[0]) % 2.0 == 0.0) }
+        .Isodd => nums(xs, 1) { n => .Bool(std.f64.trunc(n[0]) % 2.0 != 0.0) }
+        .Fact => nums(xs, 1) { n =>
+            if n[0] < 0.0 || n[0] > 170.0 { return err(.Num) }
+            let v = 1.0
+            for i in 1..whole(n[0]) + 1 { v *= i.to_f64() }
+            .Num(v)
+        }
+        .Combin => nums(xs, 2) { n =>
+            let k = std.f64.floor(n[1])
+            let m = std.f64.floor(n[0])
+            if k < 0.0 || m < k || m > 1e6 { return err(.Num) }
+            if m - k < k { k = m - k }
+            let v = 1.0
+            for i in 1..k.to_i64() + 1 { v = v * (m - k + i.to_f64()) / i.to_f64() }
+            real(std.f64.round(v))
+        }
+        .Sin => nums(xs, 1) { n => .Num(std.f64.sin(n[0])) }
+        .Cos => nums(xs, 1) { n => .Num(std.f64.cos(n[0])) }
+        .Tan => nums(xs, 1) { n => .Num(std.f64.tan(n[0])) }
+        .Asin => nums(xs, 1) { n => real(std.f64.asin(n[0])) }
+        .Acos => nums(xs, 1) { n => real(std.f64.acos(n[0])) }
+        .Atan => nums(xs, 1) { n => .Num(std.f64.atan(n[0])) }
+        .Atan2 => nums(xs, 2) { n => if n[0] == 0.0 && n[1] == 0.0 { err(.Div) } else { .Num(std.f64.atan2(n[1], n[0])) } }
+        .Degrees => nums(xs, 1) { n => .Num(n[0] * 180.0 / std.f64.PI) }
+        .Radians => nums(xs, 1) { n => .Num(n[0] * std.f64.PI / 180.0) }
+        .Not => match xs[0].truth() { .Ok(v) => .Bool(!v), .Err(e) => .Bad(e) }
+        .N => match xs[0] { .Num(n) => .Num(n), .Bool(v) => .Num(if v { 1.0 } else { 0.0 }), _ => .Num(0.0) }
+        .T => if xs[0] is .Text(_) { xs[0].clone() } else { .Text("") }
+
+        .Len => {
+            let s = xs[0].text()
+            .Num((if is_ascii(s) { s.len() } else { chars(s).len() }).to_f64())
+        }
+        .Upper => .Text(std.text.upper(xs[0].text()))
+        .Lower => .Text(std.text.lower(xs[0].text()))
+        .Proper => {
+            let out = ""
+            let start = true
+            for ch in std.text.lower(xs[0].text()).chars() {
+                let s = std.text.from_scalar(ch)
+                let up = std.text.upper(s)
+                let letter = up != s || ch >= 128
+                out.push(if start && letter { up } else { s })
+                start = !letter
+            }
+            .Text(out)
+        }
+        .Trim => {
+            let out = ""
+            for w in xs[0].text().split(" ") {
+                if w.is_empty() { continue }
+                if !out.is_empty() { out.push(" ") }
+                out.push(w)
+            }
+            .Text(out)
+        }
+        .Clean => {
+            let out = ""
+            for ch in xs[0].text().chars() { if ch >= 32 { std.text.push_scalar(mut out, ch) } }
+            .Text(out)
+        }
+        .Left | .Right => match arg(xs, 1, 1.0) {
+            .Err(e) => .Bad(e)
+            .Ok(n) => {
+                if n < 0.0 { return err(.Value) }
+                let cs = chars(xs[0].text())
+                let k = std.num.min(whole(n).to_u64(), cs.len())
+                .Text(some_chars(cs, if f is .Left { 0 } else { cs.len() - k }, k))
+            }
+        }
+        .Mid => {
+            let .Ok(at) = xs[1].number() else { return err(.Value) }
+            let .Ok(n) = xs[2].number() else { return err(.Value) }
+            if at < 1.0 || n < 0.0 { return err(.Value) }
+            .Text(some_chars(chars(xs[0].text()), whole(at).to_u64() - 1, std.num.min(whole(n), 1_000_000).to_u64()))
+        }
+        .Replace => {
+            let .Ok(at) = xs[1].number() else { return err(.Value) }
+            let .Ok(n) = xs[2].number() else { return err(.Value) }
+            if at < 1.0 || n < 0.0 { return err(.Value) }
+            let cs = chars(xs[0].text())
+            let from = std.num.min(whole(at).to_u64() - 1, cs.len())
+            .Text("${some_chars(cs, 0, from)}${xs[3].text()}${some_chars(cs, from + std.num.min(whole(n), 1_000_000).to_u64(), cs.len())}")
+        }
+        .Rept => {
+            let .Ok(n) = xs[1].number() else { return err(.Value) }
+            let s = xs[0].text()
+            if n < 0.0 || n * s.len().to_f64() > 32_767.0 { return err(.Value) }
+            .Text(s.repeat(whole(n).to_u64()))
+        }
+        .Find | .Search => match arg(xs, 2, 1.0) { .Ok(n) => place_of(xs[0].text(), xs[1].text(), n, f is .Search), .Err(e) => .Bad(e) }
+        .Substitute => {
+            let s = xs[0].text()
+            let old = xs[1].text()
+            let new = xs[2].text()
+            if old.is_empty() { return .Text(s) }
+            if xs.len() < 4 { return .Text(s.replace(old, new)) }
+            let .Ok(n) = xs[3].number() else { return err(.Value) }
+            if n < 1.0 { return err(.Value) }
+            let at: u64 = 0
+            let seen: i64 = 0
+            while (try s.find_from(old, at)).ok() is .Some(i) {
+                seen += 1
+                if seen == whole(n) { return .Text("${s[0..i]}${new}${s[i + old.len()..]}") }
+                at = i + old.len()
+            }
+            .Text(s)
+        }
+        .Exact => .Bool(xs[0].text() == xs[1].text())
+        .Char | .Unichar => nums(xs, 1) { n =>
+            let k = whole(n[0])
+            if k < 1 || k > 0x10ffff || (k >= 0xd800 && k < 0xe000) || (f is .Char && k > 255) { return err(.Value) }
+            let s = ""
+            std.text.push_scalar(mut s, k.to_u32())
+            .Text(s)
+        }
+        .Code | .Unicode => {
+            let cs = chars(xs[0].text())
+            if cs.is_empty() { err(.Value) } else { .Num(cs[0].to_f64()) }
+        }
+        .Value => match xs[0].number() { .Ok(n) => .Num(n), .Err(e) => .Bad(e) }
+        .Numbervalue => {
+            let dot = if xs.len() > 1 { xs[1].text() } else { "." }
+            let group = if xs.len() > 2 { xs[2].text() } else { "," }
+            let s = xs[0].text().replace(" ", "")
+            if !group.is_empty() { s = s.replace(group, "") }
+            if !dot.is_empty() { s = s.replace(dot, ".") }
+            if s.is_empty() { return .Num(0.0) }
+            match Value.Text(s).number() { .Ok(n) => .Num(n), .Err(e) => .Bad(e) }
+        }
+        .Text => {
+            let code = xs[1].text()
+            if xs[0] is .Text(s) && read_input(s).v is .Text(_) { return .Text(NumFmt.parse(code).words(s)) }
+            if xs[0] is .Bool(_) { return .Text(xs[0].text()) }
+            match xs[0].number() { .Ok(n) => .Text(NumFmt.parse(code).number(n).text), .Err(e) => .Bad(e) }
+        }
+        .Fixed => {
+            let .Ok(n) = xs[0].number() else { return err(.Value) }
+            let .Ok(d) = arg(xs, 1, 2.0) else { return err(.Value) }
+            let .Ok(plain_) = arg(xs, 2, 0.0) else { return err(.Value) }
+            .Text(thousands(n, std.num.min(whole(d), 15), plain_ == 0.0))
+        }
+        .Dollar => {
+            let .Ok(n) = xs[0].number() else { return err(.Value) }
+            let .Ok(d) = arg(xs, 1, 2.0) else { return err(.Value) }
+            let s = thousands(std.f64.abs(n), std.num.min(whole(d), 15), true)
+            .Text(if n < 0.0 { "($$${s})" } else { "$$${s}" })
+        }
+        .Textbefore | .Textafter => {
+            let s = xs[0].text()
+            let d = xs[1].text()
+            let .Ok(k) = arg(xs, 2, 1.0) else { return err(.Value) }
+            if d.is_empty() || k == 0.0 { return err(.Value) }
+            let places: Vec<u64> = []
+            let at: u64 = 0
+            while (try s.find_from(d, at)).ok() is .Some(i) {
+                places.push(i)
+                at = i + d.len()
+            }
+            let i = if k > 0.0 { whole(k) - 1 } else { places.len().to_i64() + whole(k) }
+            if i < 0 || i >= places.len().to_i64() { return err(.Na) }
+            let p = places[i.to_u64()]
+            .Text(if f is .Textbefore { cut(s, 0, p) } else { cut(s, p + d.len(), s.len()) })
+        }
+        .Hyperlink => if xs.len() > 1 { xs[1].clone() } else { .Text(xs[0].text()) }
+        .Address => {
+            let .Ok(r) = xs[0].number() else { return err(.Value) }
+            let .Ok(k) = xs[1].number() else { return err(.Value) }
+            let .Ok(kind) = arg(xs, 2, 1.0) else { return err(.Value) }
+            if r < 1.0 || k < 1.0 || r > MAX_ROWS.to_f64() || k > MAX_COLS.to_f64() { return err(.Value) }
+            let corner = Corner { row: whole(r) - 1, col: whole(k) - 1, row_fixed: kind == 1.0 || kind == 2.0, col_fixed: kind == 1.0 || kind == 3.0, next: 0 }
+            let on = if xs.len() > 4 { "${quote_sheet(xs[4].text())}!" } else { "" }
+            .Text("${on}${corner_text(corner)}")
+        }
+
+        .Date => nums(xs, 3) { n =>
+            let y = whole(n[0])
+            if y < 0 || y > 9999 || std.f64.abs(n[1]) > 1e5 || std.f64.abs(n[2]) > 1e7 { return err(.Num) }
+            serial_or(if y < 1900 { y + 1900 } else { y }, whole(n[1]), whole(n[2]))
+        }
+        .Time => nums(xs, 3) { n =>
+            let v = (std.f64.floor(n[0]) * 3600.0 + std.f64.floor(n[1]) * 60.0 + std.f64.floor(n[2])) / 86_400.0
+            if v < 0.0 { err(.Num) } else { .Num(v - std.f64.floor(v)) }
+        }
+        .Year => match date_part(xs[0]) { .Ok(m) => .Num(m.date.y.to_f64()), .Err(e) => .Bad(e) }
+        .Month => match date_part(xs[0]) { .Ok(m) => .Num(m.date.m.to_f64()), .Err(e) => .Bad(e) }
+        .Day => match date_part(xs[0]) { .Ok(m) => .Num(m.date.d.to_f64()), .Err(e) => .Bad(e) }
+        .Hour => match date_part(xs[0]) { .Ok(m) => .Num(m.hour.to_f64()), .Err(e) => .Bad(e) }
+        .Minute => match date_part(xs[0]) { .Ok(m) => .Num(m.min.to_f64()), .Err(e) => .Bad(e) }
+        .Second => match date_part(xs[0]) { .Ok(m) => .Num(m.sec.to_f64()), .Err(e) => .Bad(e) }
+        .Datevalue | .Timevalue => match read_typed(xs[0].text(), b.day_first).v {
+            .Num(n) => .Num(if f is .Datevalue { std.f64.floor(n) } else { n - std.f64.floor(n) })
+            _ => err(.Value)
+        }
+        .Days => nums(xs, 2) { n => .Num(std.f64.floor(n[0]) - std.f64.floor(n[1])) }
+        .Edate | .Eomonth => {
+            let .Ok(m) = date_part(xs[0]) else { return err(.Value) }
+            let .Ok(by) = xs[1].number() else { return err(.Value) }
+            if std.f64.abs(by) > 1e5 { return err(.Num) }
+            let (y, k) = add_months(m, std.f64.trunc(by).to_i64())
+            serial_or(y, k, if f is .Eomonth { month_days(y, k) } else { std.num.min(m.date.d, month_days(y, k)) })
+        }
+        .Weekday => {
+            let .Ok(n) = xs[0].number() else { return err(.Value) }
+            let .Ok(kind) = arg(xs, 1, 1.0) else { return err(.Value) }
+            if n < 0.0 { return err(.Num) }
+            let k = day_of_week(n)
+            let t = whole(kind)
+            if t == 1 { .Num(((k + 1) % 7 + 1).to_f64()) } else if t == 2 { .Num((k + 1).to_f64()) } else if t == 3 { .Num(k.to_f64()) }
+                else if t >= 11 && t <= 17 { .Num(((k + 18 - t) % 7 + 1).to_f64()) } else { err(.Num) }
+        }
+        .Isoweeknum => nums(xs, 1) { n => if n[0] < 0.0 { err(.Num) } else { .Num(iso_week(n[0]).to_f64()) } }
+        .Weeknum => {
+            let .Ok(m) = date_part(xs[0]) else { return err(.Num) }
+            let .Ok(n) = xs[0].number() else { return err(.Value) }
+            let .Ok(kind) = arg(xs, 1, 1.0) else { return err(.Value) }
+            let t = whole(kind)
+            if t == 21 { return .Num(iso_week(n).to_f64()) }
+            let first = if t == 2 || t == 11 { 0 } else if t >= 12 && t <= 17 { t - 11 } else { 6 }
+            let jan = serial_of(m.date.y, 1, 1)
+            .Num(((whole(n - jan) + (day_of_week(jan) + 7 - first) % 7) / 7 + 1).to_f64())
+        }
+        .Datedif => {
+            let .Ok(p) = date_part(xs[0]) else { return err(.Value) }
+            let .Ok(q) = date_part(xs[1]) else { return err(.Value) }
+            let a = p.date
+            let z = q.date
+            let days = days_from(z.y, z.m, z.d) - days_from(a.y, a.m, a.d)
+            if days < 0 { return err(.Num) }
+            let months = (z.y - a.y) * 12 + z.m - a.m - (if z.d < a.d { 1 } else { 0 })
+            match std.text.ascii_upper_str(xs[2].text()) {
+                "D" => .Num(days.to_f64())
+                "M" => .Num(months.to_f64())
+                "Y" => .Num((months / 12).to_f64())
+                "YM" => .Num((months % 12).to_f64())
+                "MD" => {
+                    let (y, k) = add_months(p, months)
+                    .Num((days_from(z.y, z.m, z.d) - days_from(y, k, a.d)).to_f64())
+                }
+                "YD" => .Num((days_from(z.y, z.m, z.d) - days_from(a.y + months / 12, a.m, a.d)).to_f64())
+                _ => err(.Num)
+            }
+        }
+        .Yearfrac => {
+            let .Ok(p) = date_part(xs[0]) else { return err(.Value) }
+            let .Ok(q) = date_part(xs[1]) else { return err(.Value) }
+            let .Ok(kind) = arg(xs, 2, 0.0) else { return err(.Value) }
+            let days = std.f64.abs((days_from(q.date.y, q.date.m, q.date.d) - days_from(p.date.y, p.date.m, p.date.d)).to_f64())
+            match whole(kind) {
+                1 => {
+                    let years = std.f64.abs((q.date.y - p.date.y).to_f64()) + 1.0
+                    let all = std.f64.abs((days_from(std.num.max(p.date.y, q.date.y) + 1, 1, 1) - days_from(std.num.min(p.date.y, q.date.y), 1, 1)).to_f64())
+                    .Num(days / (all / years))
+                }
+                2 => .Num(days / 360.0)
+                3 => .Num(days / 365.0)
+                _ => .Num(std.f64.abs(days360(p.date, q.date)) / 360.0)
+            }
+        }
+
+        .Pmt => nums(xs, 5) { n => if n[1] == 0.0 { err(.Num) } else { real(payment(n[0], n[1], n[2], n[3], n[4])) } }
+        .Fv => nums(xs, 5) { n => real(future(n[0], n[1], n[2], n[3], n[4])) }
+        .Pv => nums(xs, 5) { n =>
+            if n[0] == 0.0 { return real(0.0 - n[3] - n[2] * n[1]) }
+            let k = std.f64.pow(1.0 + n[0], n[1])
+            real((0.0 - n[3] - n[2] * (1.0 + n[0] * n[4]) * (k - 1.0) / n[0]) / k)
+        }
+        .Nper => nums(xs, 5) { n =>
+            if n[0] == 0.0 { return if n[1] == 0.0 { err(.Num) } else { real(0.0 - (n[2] + n[3]) / n[1]) } }
+            let k = n[1] * (1.0 + n[0] * n[4]) / n[0]
+            let ratio = (k - n[3]) / (n[2] + k)
+            if ratio <= 0.0 { err(.Num) } else { real(std.f64.ln(ratio) / std.f64.ln(1.0 + n[0])) }
+        }
+        .Ipmt => nums(xs, 6) { n => if n[1] < 1.0 || n[1] > n[2] { err(.Num) } else { real(interest(n[0], n[1], n[2], n[3], n[4], n[5])) } }
+        .Ppmt => nums(xs, 6) { n => if n[1] < 1.0 || n[1] > n[2] { err(.Num) } else { real(payment(n[0], n[2], n[3], n[4], n[5]) - interest(n[0], n[1], n[2], n[3], n[4], n[5])) } }
+        .Rate => nums(xs, 5) { n =>
+            let r = if n.len() > 5 { n[5] } else { 0.1 }
+            for _ in 0..100 {
+                let y = future(r, n[0], n[1], n[2], n[4]) - n[3]
+                let slope = (future(r + 1e-6, n[0], n[1], n[2], n[4]) - n[3] - y) / 1e-6
+                if slope == 0.0 { break }
+                let next = r - y / slope
+                if !std.f64.is_finite(next) || next <= -1.0 { return err(.Num) }
+                if std.f64.abs(next - r) < 1e-11 { return .Num(next) }
+                r = next
+            }
+            err(.Num)
+        }
+        .Sln => nums(xs, 3) { n => if n[2] == 0.0 { err(.Div) } else { .Num((n[0] - n[1]) / n[2]) } }
+        .Effect => nums(xs, 2) { n => if n[0] <= 0.0 || n[1] < 1.0 { err(.Num) } else { real(std.f64.pow(1.0 + n[0] / std.f64.floor(n[1]), std.f64.floor(n[1])) - 1.0) } }
+        .Nominal => nums(xs, 2) { n => if n[0] <= 0.0 || n[1] < 1.0 { err(.Num) } else { real(std.f64.floor(n[1]) * (std.f64.pow(n[0] + 1.0, 1.0 / std.f64.floor(n[1])) - 1.0)) } }
+        _ => err(.Name)
+    }
+}

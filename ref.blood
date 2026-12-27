@@ -1,0 +1,118 @@
+/// Cells and blocks of cells, and how people write them: `A1`, `B2:D9`.
+namespace bloodsheet
+
+/// A CSV file may have this many rows. A block to the last one means whole columns.
+pub const MAX_ROWS: u32 = 134_217_728
+/// An XLSX file, and a sheet without more rows than this, end here.
+pub const XLSX_ROWS: u32 = 1_048_576
+pub const MAX_COLS: u32 = 16_384
+
+/// A block of cells, both corners included.
+@derive(Copy, Eq, Show)
+pub struct Area { pub r0: u32, pub c0: u32, pub r1: u32, pub c1: u32 }
+
+pub fn Area.cell(r: u32, c: u32) -> Area { Area { r0: r, c0: c, r1: r, c1: c } }
+
+/// The block with these two cells as corners, in any order.
+pub fn Area.of(r0: u32, c0: u32, r1: u32, c1: u32) -> Area {
+    Area { r0: std.num.min(r0, r1), c0: std.num.min(c0, c1), r1: std.num.max(r0, r1), c1: std.num.max(c0, c1) }
+}
+
+pub fn Area.has(a: Area, r: u32, c: u32) -> bool { r >= a.r0 && r <= a.r1 && c >= a.c0 && c <= a.c1 }
+
+pub fn Area.meets(a: Area, b: Area) -> bool { a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1 }
+
+pub fn Area.join(a: Area, b: Area) -> Area {
+    Area { r0: std.num.min(a.r0, b.r0), c0: std.num.min(a.c0, b.c0), r1: std.num.max(a.r1, b.r1), c1: std.num.max(a.c1, b.c1) }
+}
+
+pub fn Area.is_cell(a: Area) -> bool { a.r0 == a.r1 && a.c0 == a.c1 }
+pub fn Area.rows(a: Area) -> u32 { a.r1 - a.r0 + 1 }
+pub fn Area.cols(a: Area) -> u32 { a.c1 - a.c0 + 1 }
+pub fn Area.count(a: Area) -> u64 { a.rows().to_u64() * a.cols().to_u64() }
+
+/// `0` is `A`, `26` is `AA`.
+pub fn col_name(col: u32) -> str {
+    let digits: Vec<u8> = []
+    let n: u32 = col + 1
+    while n > 0 {
+        n -= 1
+        digits.push('A' + (n % 26).to_u8())
+        n /= 26
+    }
+    digits.reverse()
+    digits.to_str() ?? ""
+}
+
+pub fn cell_name(r: u32, c: u32) -> str { "${col_name(c)}${r + 1}" }
+
+pub fn Area.name(a: Area) -> str {
+    if a.is_cell() { cell_name(a.r0, a.c0) } else { "${cell_name(a.r0, a.c0)}:${cell_name(a.r1, a.c1)}" }
+}
+
+/// A corner of a reference: a column, a row, or both, each perhaps with a `$`.
+@derive(Copy, Eq, Show)
+pub struct Corner { pub row: i64, pub col: i64, pub row_fixed: bool, pub col_fixed: bool, pub next: u64 }
+
+/// Reads a corner at `at`. A row or column that is not there is -1.
+pub fn scan_corner(s: [u8], at: u64) -> Option<Corner> {
+    let i = at
+    let k = Corner { row: -1, col: -1, row_fixed: false, col_fixed: false, next: at }
+    let dollar = i < s.len() && s[i] == '$'
+    if dollar { i += 1 }
+    let from = i
+    let col: i64 = 0
+    while i < s.len() && std.text.is_ascii_alpha(s[i]) && i - from < 4 {
+        let up = std.text.ascii_upper(s[i]) - 'A'
+        col = col * 26 + up.to_i64() + 1
+        i += 1
+    }
+    if i > from {
+        if col > MAX_COLS.to_i64() { return .None }
+        k.col = col - 1
+        k.col_fixed = dollar
+        k.next = i
+        if i < s.len() && s[i] == '$' {
+            k.row_fixed = true
+            i += 1
+        }
+    } else {
+        k.row_fixed = dollar
+    }
+    let digits = i
+    let row: i64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s[i]) && i - digits < 10 {
+        let d = s[i] - '0'
+        row = row * 10 + d.to_i64()
+        i += 1
+    }
+    if i > digits {
+        if row < 1 || row > MAX_ROWS.to_i64() { return .None }
+        k.row = row - 1
+        k.next = i
+    } else {
+        k.row_fixed = false
+    }
+    if k.row < 0 && k.col < 0 { return .None }
+    .Some(k)
+}
+
+/// Reads `A1`, `A1:B2`, `A:C` or `2:5`, in any case, with or without `$`.
+pub fn parse_area(text: str) -> Option<Area> {
+    let t = text.trim()
+    let s = t
+    let .Some(a) = scan_corner(s, 0) else { return .None }
+    if a.next == s.len() {
+        if a.row < 0 || a.col < 0 { return .None }
+        return .Some(Area.cell(a.row.to_u32(), a.col.to_u32()))
+    }
+    if t.byte(a.next) != ':' { return .None }
+    let .Some(b) = scan_corner(s, a.next + 1) else { return .None }
+    if b.next != s.len() || (a.row < 0) != (b.row < 0) || (a.col < 0) != (b.col < 0) { return .None }
+    if a.row < 0 { return .Some(Area.of(0, a.col.to_u32(), MAX_ROWS - 1, b.col.to_u32())) }
+    if a.col < 0 { return .Some(Area.of(a.row.to_u32(), 0, b.row.to_u32(), MAX_COLS - 1)) }
+    .Some(Area.of(a.row.to_u32(), a.col.to_u32(), b.row.to_u32(), b.col.to_u32()).whole())
+}
+
+/// `A1:C1048576` means whole columns too, as Excel writes it.
+pub fn Area.whole(a: Area) -> Area { if a.r0 == 0 && a.r1 == XLSX_ROWS - 1 { Area { r1: MAX_ROWS - 1, ..a } } else { a } }
