@@ -14,7 +14,8 @@ echo "Built $app"
 
 if [ "${1:-}" = "--install" ]; then
     installed=/Applications/Bloodsheet.app
-    if pgrep -xq Bloodsheet; then
+    # Servers for agents (`Bloodsheet mcp`) may go on: they keep the old program until they end.
+    if pgrep -fq "^$installed/Contents/MacOS/Bloodsheet$"; then
         echo "Quit Bloodsheet first, then run this again." >&2
         exit 1
     fi
